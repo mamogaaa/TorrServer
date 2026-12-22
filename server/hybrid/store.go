@@ -27,9 +27,13 @@ type Policy struct {
 	Background bool
 	Pin        bool
 }
+
+func defaultPolicy() Policy { return Policy{Prefetch: true, Background: true} }
+
 type Item struct {
 	playingUntil time.Time
 	Policy
+	Explicit    bool
 	Started     bool
 	Last        int64
 	Total, Unit int64
@@ -82,6 +86,16 @@ func Open(hot, cold string, hotMax, coldMax int64) (*Store, error) {
 	for h, x := range s.items {
 		if !Valid(h) || x == nil {
 			return nil, errors.New("bad hybrid index")
+		}
+		// Legacy indexes did not distinguish Stream from an untouched policy.
+		// Never retroactively schedule a download, even for an old Last timestamp.
+		if !x.Explicit && x.Policy != defaultPolicy() {
+			if x.Policy == (Policy{}) {
+				x.Policy = defaultPolicy()
+			} else {
+				x.Explicit = true
+			}
+			s.dirty = true
 		}
 		for i, v := range x.Locations {
 			if v == 'H' || v == 'B' {
@@ -183,7 +197,7 @@ func (s *Store) Bind(h string, info *metainfo.Info) {
 	defer s.Unlock()
 	x := s.items[h]
 	if x == nil {
-		x = &Item{}
+		x = &Item{Policy: defaultPolicy()}
 		s.items[h] = x
 	}
 	if x.Unit == 0 {

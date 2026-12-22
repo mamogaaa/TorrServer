@@ -235,3 +235,51 @@ func TestLocationsSnapshot(t *testing.T) {
 		t.Fatal("purged locations exposed")
 	}
 }
+
+func TestAutoDefault(t *testing.T) {
+	s, h, _ := fixture(t)
+	auto := Policy{Prefetch: true, Background: true}
+	if s.Snapshot().DefaultPolicy != auto || s.Policy(h) != auto || s.Policy(strings.Repeat("b", 40)) != auto {
+		t.Fatal("default differs before/after bind")
+	}
+	s.End(s.Begin(h, true))
+	if len(s.Snapshot().Queue()) != 0 {
+		t.Fatal("probe started auto")
+	}
+	s.End(s.Begin(h, false))
+	if !s.Snapshot().Items[h].Started {
+		t.Fatal("play did not start auto")
+	}
+	if err := s.Configure(h, Policy{}, 8*MiB); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := Open(s.hot, s.cold, s.hotMax, s.coldMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.End(restarted.Begin(h, false))
+	if restarted.Policy(h) != (Policy{}) || len(restarted.Snapshot().Queue()) != 0 {
+		t.Fatal("explicit Stream lost")
+	}
+}
+
+func TestLegacyPolicies(t *testing.T) {
+	s, h, _ := fixture(t)
+	s.items[h].Policy = Policy{}
+	s.items[h].Last = 123
+	k := strings.Repeat("b", 40)
+	s.items[k] = &Item{Policy: Policy{Prefetch: true}}
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(s.hot, s.cold, s.hotMax, s.coldMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Policy(h) != defaultPolicy() || r.Policy(k) != (Policy{Prefetch: true}) || len(r.Snapshot().Queue()) != 0 {
+		t.Fatal("incorrect migration")
+	}
+}

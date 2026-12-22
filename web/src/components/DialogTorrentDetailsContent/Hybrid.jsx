@@ -32,7 +32,7 @@ export default function Hybrid({ hash }) {
     return () => { live = false; clearTimeout(timer) }
   }, [url, hash, busy])
   if (!stats?.Enabled) return null
-  const item = stats.Items[hash] || {}
+  const item = stats.Items[hash] || stats.DefaultPolicy || {}
   const { Prefetch = false, Background = false, Pin = false, Hot = 0, Cold = 0, Cached = 0, Total = 0 } = item
   const save = async (Prefetch, Background, Pin) => {
     setBusy(true)

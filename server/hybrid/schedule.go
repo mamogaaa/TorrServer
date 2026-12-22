@@ -19,6 +19,7 @@ type View struct {
 	Readers, Probes                int
 }
 type Stats struct {
+	DefaultPolicy                                                      Policy
 	Enabled, Online, Critical, Limited                                 bool
 	Hot, Cold, HotMax, ColdMax, Hits, Misses, Writes, Reads, Evictions int64
 	Items                                                              map[string]View
@@ -30,7 +31,7 @@ func (s *Store) Snapshot() Stats {
 	}
 	s.Lock()
 	defer s.Unlock()
-	z := Stats{Enabled: true, Online: s.online && time.Since(s.heartbeat) < 10*time.Second, HotMax: s.hotMax, ColdMax: s.coldMax, Hits: s.hits, Misses: s.misses, Writes: s.writes, Reads: s.reads, Evictions: s.evictions, Items: map[string]View{}}
+	z := Stats{Enabled: true, DefaultPolicy: defaultPolicy(), Online: s.online && time.Since(s.heartbeat) < 10*time.Second, HotMax: s.hotMax, ColdMax: s.coldMax, Hits: s.hits, Misses: s.misses, Writes: s.writes, Reads: s.reads, Evictions: s.evictions, Items: map[string]View{}}
 	z.Critical, z.Limited = s.mode()
 	for h, x := range s.items {
 		a, b, c := x.usage()
@@ -67,6 +68,7 @@ func (s *Store) Configure(h string, p Policy, size int64) error {
 		return errors.New("cache deletion in progress")
 	}
 	x.Policy = p
+	x.Explicit = true
 	x.Started = p.Pin || p.Background && x.Total <= s.coldMax*8/10 && (x.Started || x.readers > 0 || time.Now().Before(x.playingUntil))
 	s.dirty = true
 	return nil
@@ -75,7 +77,8 @@ func (s *Store) Remove(h string) {
 	s.Lock()
 	defer s.Unlock()
 	if x := s.items[h]; x != nil {
-		x.Policy = Policy{}
+		x.Policy = defaultPolicy()
+		x.Explicit = false
 		x.Started = false
 		x.Purge = true
 		s.dirty = true
@@ -148,7 +151,7 @@ func (s *Store) Policy(h string) Policy {
 	if x := s.items[h]; x != nil {
 		return x.Policy
 	}
-	return Policy{}
+	return defaultPolicy()
 }
 func (s *Store) Evict(h string) error {
 	s.Lock()
