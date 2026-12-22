@@ -40,6 +40,7 @@ type Item struct {
 	hot, cold, cached int64
 }
 type Store struct {
+	drainCursor string
 	saveMu      sync.Mutex
 	BeforePurge func(string)
 	heartbeat   time.Time
@@ -443,8 +444,16 @@ func (s *Store) drain() error {
 			return nil
 		}
 	}
-	for _, h := range keys {
+	// LRU chooses victims, not the next writer. Always rotate the writer
+	// so a scanner producing new pieces cannot starve the viewing session.
+	sort.Strings(keys)
+	start := sort.Search(len(keys), func(i int) bool { return keys[i] > s.drainCursor })
+	for n := range keys {
+		h := keys[(start+n)%len(keys)]
 		x := s.items[h]
+		if x.cached == x.cold || x.Purge {
+			continue
+		}
 		for i, v := range x.Locations {
 			if v != 'H' {
 				continue
@@ -457,7 +466,14 @@ func (s *Store) drain() error {
 				s.Unlock()
 				return errors.New("cold quota")
 			}
-			playing := len(s.sessions) > 0
+			s.drainCursor = h
+			playing := false
+			for v := range s.sessions {
+				if !v.probe {
+					playing = true
+					break
+				}
+			}
 			s.Unlock()
 			if playing {
 				time.Sleep(300 * time.Millisecond)

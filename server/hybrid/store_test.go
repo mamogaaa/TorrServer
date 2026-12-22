@@ -192,3 +192,27 @@ func TestHeartbeatRequiresPlayback(t *testing.T) {
 		t.Fatal("buffered playback lost priority")
 	}
 }
+
+func TestScanCannotStarveBackgroundFlush(t *testing.T) {
+	s, a, d := fixture(t)
+	b := strings.Repeat("b", 40)
+	s.Bind(b, &metainfo.Info{PieceLength: MiB, Length: MiB, Pieces: make([]byte, 20)})
+	s.items[b].Last = 100
+	for _, h := range []string{a, b} {
+		if err := s.Put(h, 0, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(a, 2, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if s.Snapshot().Items[b].Cold != MiB {
+		t.Fatal("busy scanner took both turns")
+	}
+}
