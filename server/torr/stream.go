@@ -1,7 +1,7 @@
 package torr
 
 import (
-	// "context"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -99,6 +99,11 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 	defer t.CloseReader(reader)
 	probe := req.URL.Query().Get("intent") == "probe" || req.Method == http.MethodHead
 	defer reader.Classify(probe)()
+	if probe {
+		ctx, cancel := context.WithTimeout(req.Context(), 45*time.Second)
+		defer cancel()
+		req = req.WithContext(ctx)
+	}
 	// A read waiting for data must end when the client goes away (players drop the
 	// connection on every seek), otherwise the reader outlives the request
 	reader.SetContext(req.Context())

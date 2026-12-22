@@ -67,7 +67,7 @@ func (s *Store) Configure(h string, p Policy, size int64) error {
 		return errors.New("cache deletion in progress")
 	}
 	x.Policy = p
-	x.Started = p.Pin || p.Background && x.Total <= s.coldMax*8/10 && (x.Started || x.readers > 0)
+	x.Started = p.Pin || p.Background && x.Total <= s.coldMax*8/10 && (x.Started || x.readers > 0 || time.Now().Before(x.playingUntil))
 	s.dirty = true
 	return nil
 }
@@ -154,7 +154,7 @@ func (s *Store) Evict(h string) error {
 	s.Lock()
 	defer s.Unlock()
 	x := s.items[h]
-	if x == nil || x.Pin || x.readers+x.probes != 0 {
+	if x == nil || x.Pin || time.Now().Before(x.playingUntil) || x.readers+x.probes != 0 {
 		return errors.New("busy, pinned or missing")
 	}
 	x.Purge = true
@@ -181,4 +181,23 @@ func (z Stats) Queue() []string {
 		return a[i] < a[j]
 	})
 	return a
+}
+
+// Jellyfin can buffer a whole file and close the HTTP request while playback
+// is still in progress. A heartbeat extends the low-bandwidth interval, never
+// starts an unknown job, and expires automatically if the client disappears.
+func (s *Store) Playing(h string) {
+	s.Lock()
+	defer s.Unlock()
+	x := s.items[h]
+	if x == nil || x.Purge || x.Last == 0 {
+		return
+	}
+	now := time.Now()
+	x.playingUntil = now.Add(15 * time.Second)
+	s.grace = now.Add(60 * time.Second)
+	if now.Unix()-x.Last >= 30 {
+		x.Last = now.Unix()
+		s.dirty = true
+	}
 }

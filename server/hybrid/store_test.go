@@ -177,3 +177,18 @@ func TestRetryAfterPressure(t *testing.T) {
 		t.Fatal("piece did not reach storage")
 	}
 }
+
+func TestHeartbeatRequiresPlayback(t *testing.T) {
+	s, h, _ := fixture(t)
+	s.Playing(h)
+	if s.Snapshot().Limited {
+		t.Fatal("unwatched heartbeat")
+	}
+	v := s.Begin(h, false)
+	s.End(v)
+	s.grace = time.Time{}
+	s.Playing(h)
+	if !s.Snapshot().Limited || s.Evict(h) == nil {
+		t.Fatal("buffered playback lost priority")
+	}
+}

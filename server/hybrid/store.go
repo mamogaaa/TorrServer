@@ -28,6 +28,7 @@ type Policy struct {
 	Pin        bool
 }
 type Item struct {
+	playingUntil time.Time
 	Policy
 	Started     bool
 	Last        int64
@@ -372,7 +373,7 @@ func (s *Store) drain() error {
 	for _, h := range keys {
 		x := s.items[h]
 		_, cached, _ := x.usage()
-		if x.readers+x.probes == 0 && (x.Purge || s.cleaning && !x.Pin && cached > 0) {
+		if x.readers+x.probes == 0 && (x.Purge || s.cleaning && !x.Pin && !time.Now().Before(x.playingUntil) && cached > 0) {
 			x.Purge = true
 			x.Started = false
 			s.dirty = true

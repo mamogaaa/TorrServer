@@ -24,6 +24,10 @@ func hybridUpdate(c *gin.Context) {
 	}
 	var e error
 	switch r.Action {
+	case "playing":
+		hybrid.Default.Playing(r.Hash)
+		c.Status(204)
+		return
 	case "set":
 		e = torr.ConfigureHybrid(r.Hash, r.Policy)
 	case "evict":
