@@ -147,7 +147,7 @@ const sameFileList = (left, right) => {
   )
 }
 
-const Torrent = ({ torrent }) => {
+const Torrent = ({ torrent, linkRef }) => {
   const { t } = useTranslation()
   const [isDetailedInfoOpened, setIsDetailedInfoOpened] = useState(false)
   const [isDeleteTorrentOpened, setIsDeleteTorrentOpened] = useState(false)
@@ -406,7 +406,7 @@ const Torrent = ({ torrent }) => {
 
   return (
     <>
-      <TorrentCard>
+      <TorrentCard ref={linkRef} data-torrent-hash={hash} aria-current={linkRef ? 'location' : undefined}>
         <TorrentCardPoster isPoster={poster} onClick={handleClickOpenEditDialog}>
           {poster ? <img src={poster} alt='poster' loading='lazy' decoding='async' /> : <NoImageIcon />}
         </TorrentCardPoster>
@@ -677,6 +677,7 @@ export default memo(Torrent, (prev, next) => {
   const p = prev.torrent
   const n = next.torrent
   return (
+    prev.linkRef === next.linkRef &&
     p.hash === n.hash &&
     p.title === n.title &&
     p.name === n.name &&

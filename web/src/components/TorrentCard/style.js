@@ -6,6 +6,11 @@ export const TorrentCard = styled.div`
       torrentCard: { cardPrimaryColor },
     },
   }) => css`
+    &[aria-current='location'] {
+      outline: 4px solid #009b87;
+      outline-offset: 3px;
+      content-visibility: visible;
+    }
     border-radius: 5px;
     content-visibility: auto;
     contain-intrinsic-height: auto 180px;

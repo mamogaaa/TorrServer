@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import TorrentCard from 'components/TorrentCard'
 import CircularProgress from '@material-ui/core/CircularProgress'
@@ -11,15 +11,39 @@ import AddFirstTorrent from './AddFirstTorrent'
 import { SearchFieldWrapper } from './style'
 
 export default function TorrentList({ isOffline, isLoading, sortABC, torrents, sortCategory }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const [fragment, setFragment] = useState(() => window.location.hash)
+  const target = useRef(null)
+  useEffect(() => {
+    const sync = () => setFragment(window.location.hash)
+    window.addEventListener('hashchange', sync)
+    sync()
+    return () => window.removeEventListener('hashchange', sync)
+  }, [])
+  const hash = /^#\/torrent\/([a-f0-9]{40})$/i.exec(fragment)?.[1].toLowerCase()
+  const linked = hash && torrents?.find(item => item.hash.toLowerCase() === hash)
+  const missing = fragment.startsWith('#/torrent/') && !linked
+  const ready = !isOffline && !isLoading
+  const found = Boolean(linked)
+  useEffect(() => {
+    if (!ready || (!found && !missing)) return undefined
+    const frame = requestAnimationFrame(() => target.current?.scrollIntoView({ block: 'center' }))
+    return () => cancelAnimationFrame(frame)
+  }, [ready, fragment, found, missing])
+  const notice = missing && ready && (
+    <div role='status' ref={target} style={{ gridColumn: '1 / -1', padding: 12 }}>
+      {i18n.language.startsWith('ru') ? 'Раздача по этой ссылке не найдена' : 'Linked torrent not found'}
+    </div>
+  )
   const [search, setSearch] = useState('')
   const sortedTorrents = useMemo(() => {
     if (!torrents) return []
     const query = search.trim().toLowerCase()
     const filtered = torrents.filter(
       torrent =>
-        (sortCategory === 'all' || torrent.category === sortCategory) &&
-        (!query || [torrent.title, torrent.name].some(name => (name || '').toLowerCase().includes(query))),
+        torrent === linked ||
+        ((sortCategory === 'all' || torrent.category === sortCategory) &&
+          (!query || [torrent.title, torrent.name].some(name => (name || '').toLowerCase().includes(query)))),
     )
 
     if (sortABC) {
@@ -33,7 +57,7 @@ export default function TorrentList({ isOffline, isLoading, sortABC, torrents, s
       if (tsA !== tsB) return tsB - tsA
       return a.hash.localeCompare(b.hash)
     })
-  }, [torrents, sortCategory, sortABC, search])
+  }, [torrents, sortCategory, sortABC, search, linked])
 
   if (isLoading || isOffline || !torrents?.length) {
     return (
@@ -43,7 +67,7 @@ export default function TorrentList({ isOffline, isLoading, sortABC, torrents, s
         ) : isLoading ? (
           <CircularProgress color='secondary' />
         ) : (
-          !torrents.length && <AddFirstTorrent />
+          notice || <AddFirstTorrent />
         )}
       </CenteredGrid>
     )
@@ -64,8 +88,9 @@ export default function TorrentList({ isOffline, isLoading, sortABC, torrents, s
           fullWidth
         />
       </SearchFieldWrapper>
+      {notice}
       {sortedTorrents.map(torrent => (
-        <TorrentCard key={torrent.hash} torrent={torrent} />
+        <TorrentCard key={torrent.hash} torrent={torrent} linkRef={torrent === linked ? target : undefined} />
       ))}
     </TorrentListWrapper>
   )
