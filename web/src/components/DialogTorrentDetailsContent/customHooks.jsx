@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { cacheHost, settingsHost } from 'utils/Hosts'
 import axios from 'axios'
 
-export const useUpdateCache = hash => {
+export const useUpdateCache = (hash, passive) => {
   const [cache, setCache] = useState({})
   useEffect(() => {
     let live = true
@@ -10,9 +10,9 @@ export const useUpdateCache = hash => {
     async function poll() {
       let delay = 1000
       try {
-        const { data } = await axios.post(cacheHost(), { action: 'get', hash })
+        const { data } = await axios.post(cacheHost(), { action: passive ? 'peek' : 'get', hash })
         if (live) setCache(data)
-        delay = data.Hybrid ? 600 : 100
+        delay = passive && !data.Torrent ? 3000 : data.Hybrid ? 600 : 100
       } catch {
         if (live) setCache({})
       }
@@ -23,7 +23,7 @@ export const useUpdateCache = hash => {
       live = false
       clearTimeout(timer)
     }
-  }, [hash])
+  }, [hash, passive])
 
   return cache
 }

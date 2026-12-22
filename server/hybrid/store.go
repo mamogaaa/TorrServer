@@ -518,10 +518,16 @@ func (s *Store) drain() error {
 
 // Locations returns an isolated snapshot in piece order. No disk reads on UI polls.
 func (s *Store) Locations(h string) []byte {
+	_, _, locations := s.PieceLayout(h)
+	return locations
+}
+
+// PieceLayout reads persisted layout metadata without binding a peer engine.
+func (s *Store) PieceLayout(h string) (int64, int64, []byte) {
 	s.Lock()
 	defer s.Unlock()
 	if x := s.items[h]; x != nil && !x.Purge {
-		return append([]byte(nil), x.Locations...)
+		return x.Total, x.Unit, append([]byte(nil), x.Locations...)
 	}
-	return nil
+	return 0, 0, nil
 }

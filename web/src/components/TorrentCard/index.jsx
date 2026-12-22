@@ -182,7 +182,19 @@ const Torrent = ({ torrent, linkRef }) => {
   const fullScreen = useMediaQuery(theme.breakpoints.down('md'))
 
   const openDetailedInfo = () => setIsDetailedInfoOpened(true)
-  const closeDetailedInfo = () => setIsDetailedInfoOpened(false)
+  const closeDetailedInfo = () => {
+    setIsDetailedInfoOpened(false)
+    if (linkRef && window.location.hash.toLowerCase() === `#/torrent/${torrent.hash.toLowerCase()}`) {
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
+      window.dispatchEvent(new Event('hashchange'))
+    }
+  }
+  useEffect(() => {
+    if (!isDetailedInfoOpened) return undefined
+    const reset = () => setIsDetailedInfoOpened(false)
+    window.addEventListener('hashchange', reset)
+    return () => window.removeEventListener('hashchange', reset)
+  }, [isDetailedInfoOpened])
   const openDeleteTorrentAlert = () => setIsDeleteTorrentOpened(true)
   const closeDeleteTorrentAlert = () => setIsDeleteTorrentOpened(false)
 
@@ -601,7 +613,8 @@ const Torrent = ({ torrent, linkRef }) => {
       </TorrentCard>
 
       <StyledDialog
-        open={isDetailedInfoOpened}
+        open={Boolean(linkRef) || isDetailedInfoOpened}
+        PaperProps={{ 'data-details-hash': hash }}
         onClose={closeDetailedInfo}
         fullScreen={fullScreen}
         fullWidth
@@ -609,7 +622,13 @@ const Torrent = ({ torrent, linkRef }) => {
         TransitionComponent={Transition}
         ref={detailedInfoDialogRef}
       >
-        <DialogTorrentDetailsContent closeDialog={closeDetailedInfo} torrent={torrent} />
+        {(linkRef || isDetailedInfoOpened) && (
+          <DialogTorrentDetailsContent
+            closeDialog={closeDetailedInfo}
+            passive={Boolean(linkRef)}
+            torrent={linkRef ? { ...torrent, name: name || title || hash, file_stats: fileList } : torrent}
+          />
+        )}
       </StyledDialog>
 
       <Dialog open={isDeleteTorrentOpened} onClose={closeDeleteTorrentAlert}>

@@ -10,6 +10,7 @@ import (
 	"github.com/anacrolix/torrent"
 	"golang.org/x/time/rate"
 	"server/hybrid"
+	cacheSt "server/torr/storage/state"
 )
 
 func capacity(name string, def int64) int64 {
@@ -195,4 +196,34 @@ func (bt *BTServer) schedule() {
 			}
 		}
 	}
+}
+
+// PeekCache never starts a torrent or extends its expiry.
+func PeekCache(h string) *cacheSt.CacheState {
+	hash, ok := hashFromHex(h)
+	if !ok {
+		return nil
+	}
+	if t := bts.GetTorrent(hash); t != nil {
+		if st := t.CacheState(); st != nil {
+			return st
+		}
+	}
+	if hybrid.Default == nil {
+		return nil
+	}
+	total, unit, locations := hybrid.Default.PieceLayout(hash.HexString())
+	if unit <= 0 || len(locations) == 0 {
+		return nil
+	}
+	st := &cacheSt.CacheState{Hybrid: true, Hash: hash.HexString(), PiecesLength: unit, PiecesCount: len(locations), Pieces: map[int]cacheSt.ItemState{}, Readers: []*cacheSt.ReaderState{}}
+	for i, v := range locations {
+		if v == 0 {
+			continue
+		}
+		size := min(unit, total-int64(i)*unit)
+		st.Pieces[i] = cacheSt.ItemState{Id: i, Length: size, Size: size, Completed: true, Location: string(v)}
+		st.Filled += size
+	}
+	return st
 }

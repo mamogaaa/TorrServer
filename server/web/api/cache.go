@@ -9,7 +9,7 @@ import (
 	"github.com/pkg/errors"
 )
 
-// Action: get
+// Action: get, peek
 type cacheReqJS struct {
 	requestI
 	Hash string `json:"hash,omitempty"`
@@ -37,6 +37,12 @@ func cache(c *gin.Context) {
 	}
 	c.Status(http.StatusBadRequest)
 	switch req.Action {
+	case "peek":
+		if st := torr.PeekCache(req.Hash); st != nil {
+			c.JSON(200, st)
+		} else {
+			c.JSON(200, struct{}{})
+		}
 	case "get":
 		{
 			getCache(req, c)

@@ -39,7 +39,7 @@ const Loader = () => (
   </div>
 )
 
-export default function DialogTorrentDetailsContent({ closeDialog, torrent }) {
+export default function DialogTorrentDetailsContent({ closeDialog, torrent, passive }) {
   const { t, i18n } = useTranslation()
   const [isLoading, setIsLoading] = useState(true)
   const [isDetailedCacheView, setIsDetailedCacheView] = useState(false)
@@ -63,7 +63,7 @@ export default function DialogTorrentDetailsContent({ closeDialog, torrent }) {
     file_stats: torrentFileList,
   } = torrent
 
-  const cache = useUpdateCache(hash)
+  const cache = useUpdateCache(hash, passive)
   const settings = useGetSettings()
 
   const { Capacity, PiecesCount, PiecesLength, Filled } = cache
@@ -109,6 +109,7 @@ export default function DialogTorrentDetailsContent({ closeDialog, torrent }) {
   const bufferSize = preloadSize > 33554432 ? preloadSize : 33554432 // Not less than 32MB
 
   const getParsedTitle = () => {
+    if (passive && title && name === title) return title
     const newNameStringArr = []
 
     const torrentParsedName = name && ptt.parse(name)
@@ -152,9 +153,9 @@ export default function DialogTorrentDetailsContent({ closeDialog, torrent }) {
           }),
         }}
       >
-        {isLoading ? (
+        {isLoading && !passive ? (
           <Loader />
-        ) : isDetailedCacheView ? (
+        ) : isDetailedCacheView && PiecesCount ? (
           <DetailedView
             downloadSpeed={downloadSpeed}
             uploadSpeed={uploadSpeed}
@@ -210,39 +211,50 @@ export default function DialogTorrentDetailsContent({ closeDialog, torrent }) {
               </div>
             </MainSection>
 
-            <CacheSection>
-              <SectionHeader>
-                <SectionTitle mb={20}>
-                  {cache.Hybrid ? (i18n.language.startsWith('ru') ? 'Карта раздачи' : 'Piece map') : t('Buffer')}
-                </SectionTitle>
-                {!cache.Hybrid && bufferSize <= 33554432 && <SectionSubName>{t('BufferNote')}</SectionSubName>}
-                <LoadingProgress
-                  value={Filled}
-                  style={{ marginTop: '5px' }}
-                  fullAmount={cache.Hybrid ? torrentSize || 1 : bufferSize}
-                  label={
-                    cache.Hybrid
-                      ? `${humanizeSize(Filled) || '0 B'} / ${humanizeSize(torrentSize)}`
-                      : `${humanizeSize(bufferSize)} / ${humanizeSize(Filled) || `0 ${t('B')}`}`
-                  }
-                />
-              </SectionHeader>
+            {passive && !PiecesCount ? (
+              <CacheSection>
+                <SectionTitle>{i18n.language.startsWith('ru') ? 'Нет данных о кэше' : 'No cache data'}</SectionTitle>
+              </CacheSection>
+            ) : (
+              <CacheSection>
+                <SectionHeader>
+                  <SectionTitle mb={20}>
+                    {cache.Hybrid ? (i18n.language.startsWith('ru') ? 'Карта раздачи' : 'Piece map') : t('Buffer')}
+                  </SectionTitle>
+                  {!cache.Hybrid && bufferSize <= 33554432 && <SectionSubName>{t('BufferNote')}</SectionSubName>}
+                  <LoadingProgress
+                    value={Filled}
+                    style={{ marginTop: '5px' }}
+                    fullAmount={cache.Hybrid ? torrentSize || 1 : bufferSize}
+                    label={
+                      cache.Hybrid
+                        ? `${humanizeSize(Filled) || '0 B'} / ${humanizeSize(torrentSize)}`
+                        : `${humanizeSize(bufferSize)} / ${humanizeSize(Filled) || `0 ${t('B')}`}`
+                    }
+                  />
+                </SectionHeader>
 
-              <TorrentCache isMini cache={cache} isSnakeDebugMode={isSnakeDebugMode} />
-              <Button
-                style={{ marginTop: '30px' }}
-                variant='contained'
-                color='primary'
-                size='large'
-                onClick={() => setIsDetailedCacheView(true)}
-              >
-                {t('DetailedCacheView.button')}
-              </Button>
-            </CacheSection>
+                <TorrentCache isMini cache={cache} isSnakeDebugMode={isSnakeDebugMode} />
+                <Button
+                  style={{ marginTop: '30px' }}
+                  variant='contained'
+                  color='primary'
+                  size='large'
+                  onClick={() => setIsDetailedCacheView(true)}
+                >
+                  {t('DetailedCacheView.button')}
+                </Button>
+              </CacheSection>
+            )}
 
             <TorrentFilesSection>
               <SectionTitle mb={20}>{t('TorrentContent')}</SectionTitle>
 
+              {passive && !torrentFileList?.length && (
+                <SectionSubName>
+                  {i18n.language.startsWith('ru') ? 'Список файлов ещё не сохранён' : 'No saved file list yet'}
+                </SectionSubName>
+              )}
               <ButtonGroup style={{ marginBottom: '30px' }} color='secondary'>
                 <Button
                   variant={filesView === 'playlist' ? 'contained' : 'outlined'}
