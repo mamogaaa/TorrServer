@@ -5,6 +5,7 @@ import isEqual from 'lodash/isEqual'
 import { DarkModeContext } from 'components/App'
 import { THEME_MODES } from 'style/materialUISetup'
 
+import PieceMap from './PieceMap'
 import { useCreateCacheMap } from '../customHooks'
 import getShortCacheMap from './getShortCacheMap'
 import fitCacheMap from './fitCacheMap'
@@ -13,7 +14,7 @@ import { createGradient, snakeSettings } from './snakeSettings'
 
 const MAX_SHRINK = 256
 
-const TorrentCache = ({ cache, isMini, isSnakeDebugMode }) => {
+const LegacyCache = ({ cache, isMini, isSnakeDebugMode }) => {
   const { t } = useTranslation()
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 })
   const { width } = dimensions
@@ -47,11 +48,22 @@ const TorrentCache = ({ cache, isMini, isSnakeDebugMode }) => {
   if (isMini) {
     // there can't be more blocks than pieces in the torrent, even if the cache is bigger than the torrent
     const preloadPiecesAmount = Math.min(Math.round(cache.Capacity / cache.PiecesLength - 1), cache.PiecesCount)
-    shotCacheMap = getShortCacheMap({ cacheMap, preloadPiecesAmount, piecesInOneRow })
+    shotCacheMap = getShortCacheMap({
+      cacheMap,
+      preloadPiecesAmount,
+      piecesInOneRow,
+    })
   }
   const fullSource = isMini ? shotCacheMap : cacheMap
   const source = useMemo(
-    () => fitCacheMap({ source: fullSource, piecesInOneRow, pieceSizeWithGap, canvasWidth, shrink }),
+    () =>
+      fitCacheMap({
+        source: fullSource,
+        piecesInOneRow,
+        pieceSizeWithGap,
+        canvasWidth,
+        shrink,
+      }),
     [fullSource, piecesInOneRow, pieceSizeWithGap, canvasWidth, shrink],
   )
   const startingXPoint = Math.ceil((canvasWidth - pieceSizeWithGap * piecesInOneRow) / 2) // needed to center grid
@@ -162,7 +174,16 @@ const TorrentCache = ({ cache, isMini, isSnakeDebugMode }) => {
   )
 }
 
+const TorrentCache = ({ cache, ...props }) =>
+  cache.Hybrid ? <PieceMap key={cache.Hash} cache={cache} {...props} /> : <LegacyCache cache={cache} {...props} />
+
 export default memo(
   TorrentCache,
-  (prev, next) => isEqual(prev.cache.Pieces, next.cache.Pieces) && isEqual(prev.cache.Readers, next.cache.Readers),
+  (prev, next) =>
+    prev.cache.Hash === next.cache.Hash &&
+    prev.cache.Hybrid === next.cache.Hybrid &&
+    prev.cache.PiecesCount === next.cache.PiecesCount &&
+    prev.isSnakeDebugMode === next.isSnakeDebugMode &&
+    isEqual(prev.cache.Pieces, next.cache.Pieces) &&
+    isEqual(prev.cache.Readers, next.cache.Readers),
 )

@@ -1,34 +1,28 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { cacheHost, settingsHost } from 'utils/Hosts'
 import axios from 'axios'
 
 export const useUpdateCache = hash => {
   const [cache, setCache] = useState({})
-  const componentIsMounted = useRef(true)
-  const timerID = useRef(null)
-
-  useEffect(
-    () => () => {
-      // this function is required to notify "updateCache" when NOT to make state update
-      componentIsMounted.current = false
-    },
-    [],
-  )
-
   useEffect(() => {
-    if (hash) {
-      timerID.current = setInterval(() => {
-        const updateCache = newCache => componentIsMounted.current && setCache(newCache)
-
-        axios
-          .post(cacheHost(), { action: 'get', hash })
-          .then(({ data }) => updateCache(data))
-          // empty cache if error
-          .catch(() => updateCache({}))
-      }, 100)
-    } else clearInterval(timerID.current)
-
-    return () => clearInterval(timerID.current)
+    let live = true
+    let timer
+    async function poll() {
+      let delay = 1000
+      try {
+        const { data } = await axios.post(cacheHost(), { action: 'get', hash })
+        if (live) setCache(data)
+        delay = data.Hybrid ? 600 : 100
+      } catch {
+        if (live) setCache({})
+      }
+      if (live) timer = setTimeout(poll, delay)
+    }
+    if (hash) poll()
+    return () => {
+      live = false
+      clearTimeout(timer)
+    }
   }, [hash])
 
   return cache
@@ -60,11 +54,11 @@ export const useCreateCacheMap = cache => {
   return cacheMap
 }
 
-export const useGetSettings = cache => {
+export const useGetSettings = () => {
   const [settings, setSettings] = useState()
   useEffect(() => {
     axios.post(settingsHost(), { action: 'get' }).then(({ data }) => setSettings(data))
-  }, [cache])
+  }, [])
 
   return settings
 }

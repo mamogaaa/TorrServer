@@ -515,3 +515,13 @@ func (s *Store) drain() error {
 	s.Unlock()
 	return nil
 }
+
+// Locations returns an isolated snapshot in piece order. No disk reads on UI polls.
+func (s *Store) Locations(h string) []byte {
+	s.Lock()
+	defer s.Unlock()
+	if x := s.items[h]; x != nil && !x.Purge {
+		return append([]byte(nil), x.Locations...)
+	}
+	return nil
+}

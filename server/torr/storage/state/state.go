@@ -5,6 +5,7 @@ import (
 )
 
 type CacheState struct {
+	Hybrid       bool `json:",omitempty"`
 	Hash         string
 	Capacity     int64
 	Filled       int64
@@ -21,6 +22,8 @@ type ItemState struct {
 	Size      int64
 	Completed bool
 	Priority  int
+	Location  string `json:",omitempty"`
+	Checking  bool   `json:",omitempty"`
 }
 
 type ReaderState struct {

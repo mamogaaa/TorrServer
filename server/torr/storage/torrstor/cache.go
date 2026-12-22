@@ -235,10 +235,34 @@ func (c *Cache) GetState() *state.CacheState {
 		}
 	}
 
-	for i, b := range c.blocks {
-		if b.Completion().Complete {
-			fill += b.Size
-			piecesState[i] = state.ItemState{Id: i, Size: b.Size, Length: b.Size, Completed: true}
+	if len(c.blocks) > 0 && c.torrent != nil {
+		cState.Hybrid = true
+		runs := c.torrent.PieceStateRuns()
+		locations := c.blocks[0].Store.Locations(c.hash.HexString())
+		index := 0
+		for _, run := range runs {
+			for range run.Length {
+				i := index
+				index++
+				b := c.blocks[i]
+				piece := state.ItemState{Id: i, Length: b.Size, Priority: int(run.Priority), Checking: run.Checking}
+				if i < len(locations) && locations[i] != 0 {
+					piece.Location = string(locations[i])
+				} else if b.Completion().Complete {
+					piece.Location = "R"
+				}
+				if piece.Location != "" {
+					piece.Completed = true
+					piece.Size = b.Size
+					piece.Priority = 0
+					fill += b.Size
+				} else if run.Partial || run.Checking {
+					piece.Size = max(0, min(b.Size, b.Size-c.torrent.PieceBytesMissing(i)))
+				} else if piece.Priority == 0 {
+					continue
+				}
+				piecesState[i] = piece
+			}
 		}
 	}
 	readersState := make([]*state.ReaderState, 0)

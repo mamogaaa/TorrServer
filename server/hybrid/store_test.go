@@ -216,3 +216,22 @@ func TestScanCannotStarveBackgroundFlush(t *testing.T) {
 		t.Fatal("busy scanner took both turns")
 	}
 }
+
+func TestLocationsSnapshot(t *testing.T) {
+	s, h, data := fixture(t)
+	if err := s.Put(h, 3, data); err != nil {
+		t.Fatal(err)
+	}
+	v := s.Locations(h)
+	if len(v) != 8 || v[3] != 'H' || v[2] != 0 {
+		t.Fatal(v)
+	}
+	v[3] = 'C'
+	if s.Locations(h)[3] != 'H' {
+		t.Fatal("snapshot aliased store")
+	}
+	s.Remove(h)
+	if s.Locations(h) != nil {
+		t.Fatal("purged locations exposed")
+	}
+}

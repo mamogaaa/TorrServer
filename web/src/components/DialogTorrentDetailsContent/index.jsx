@@ -1,4 +1,3 @@
-import Hybrid from './Hybrid'
 import { NoImageIcon } from 'icons'
 import { humanizeSize, removeRedundantCharacters } from 'utils/Utils'
 import { useEffect, useState } from 'react'
@@ -10,6 +9,7 @@ import { GETTING_INFO, IN_DB } from 'torrentStates'
 import CircularProgress from '@material-ui/core/CircularProgress'
 import { useTranslation } from 'react-i18next'
 
+import Hybrid from './Hybrid'
 import { useUpdateCache, useGetSettings } from './customHooks'
 import DialogHeader from './DialogHeader'
 import TorrentCache from './TorrentCache'
@@ -40,7 +40,7 @@ const Loader = () => (
 )
 
 export default function DialogTorrentDetailsContent({ closeDialog, torrent }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const [isLoading, setIsLoading] = useState(true)
   const [isDetailedCacheView, setIsDetailedCacheView] = useState(false)
   const [viewedFileList, setViewedFileList] = useState()
@@ -64,7 +64,7 @@ export default function DialogTorrentDetailsContent({ closeDialog, torrent }) {
   } = torrent
 
   const cache = useUpdateCache(hash)
-  const settings = useGetSettings(cache)
+  const settings = useGetSettings()
 
   const { Capacity, PiecesCount, PiecesLength, Filled } = cache
 
@@ -137,14 +137,19 @@ export default function DialogTorrentDetailsContent({ closeDialog, torrent }) {
       <DialogHeader
         onClose={closeDialog}
         title={isDetailedCacheView ? t('DetailedCacheView.header') : t('TorrentDetails')}
-        {...(isDetailedCacheView && { onBack: () => setIsDetailedCacheView(false) })}
+        {...(isDetailedCacheView && {
+          onBack: () => setIsDetailedCacheView(false),
+        })}
       />
 
       <div
         style={{
           minHeight: '80vh',
           overflow: 'auto',
-          ...(isDetailedCacheView && { display: 'flex', flexDirection: 'column' }),
+          ...(isDetailedCacheView && {
+            display: 'flex',
+            flexDirection: 'column',
+          }),
         }}
       >
         {isLoading ? (
@@ -207,13 +212,19 @@ export default function DialogTorrentDetailsContent({ closeDialog, torrent }) {
 
             <CacheSection>
               <SectionHeader>
-                <SectionTitle mb={20}>{t('Buffer')}</SectionTitle>
-                {bufferSize <= 33554432 && <SectionSubName>{t('BufferNote')}</SectionSubName>}
+                <SectionTitle mb={20}>
+                  {cache.Hybrid ? (i18n.language.startsWith('ru') ? 'Карта раздачи' : 'Piece map') : t('Buffer')}
+                </SectionTitle>
+                {!cache.Hybrid && bufferSize <= 33554432 && <SectionSubName>{t('BufferNote')}</SectionSubName>}
                 <LoadingProgress
                   value={Filled}
                   style={{ marginTop: '5px' }}
-                  fullAmount={bufferSize}
-                  label={`${humanizeSize(bufferSize)} / ${humanizeSize(Filled) || `0 ${t('B')}`}`}
+                  fullAmount={cache.Hybrid ? torrentSize || 1 : bufferSize}
+                  label={
+                    cache.Hybrid
+                      ? `${humanizeSize(Filled) || '0 B'} / ${humanizeSize(torrentSize)}`
+                      : `${humanizeSize(bufferSize)} / ${humanizeSize(Filled) || `0 ${t('B')}`}`
+                  }
                 />
               </SectionHeader>
 
