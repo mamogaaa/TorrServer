@@ -21,6 +21,7 @@ type Block struct {
 	Digest   metainfo.Hash
 	data     []byte
 	verified bool
+	saving   bool
 	access   atomic.Int64
 }
 
@@ -82,27 +83,38 @@ func (p *Block) MarkComplete() error {
 	}
 	p.verified = true
 	p.access.Store(time.Now().UnixNano())
-	data := p.data
 	p.Unlock()
 	// MarkComplete runs inside the engine's client lock. No disk I/O here.
+	p.Spill()
+	return nil
+}
+
+// Spill can be retried after backpressure without asking peers for more data.
+func (p *Block) Spill() {
+	p.Lock()
+	if !p.verified || p.saving {
+		p.Unlock()
+		return
+	}
+	p.saving = true
+	data := p.data
+	p.Unlock()
 	go func() {
-		if e := p.Store.Put(p.Hash, p.Index, data); e != nil {
-			return
-		}
+		e := p.Store.Put(p.Hash, p.Index, data)
 		p.Lock()
 		defer p.Unlock()
-		if len(p.data) > 0 && &p.data[0] == &data[0] {
+		p.saving = false
+		if e == nil && len(p.data) > 0 && &p.data[0] == &data[0] {
 			p.data = nil
 			p.verified = false
 		}
 	}()
-	return nil
 }
 func (p *Block) Ram() int64 { p.RLock(); defer p.RUnlock(); return int64(len(p.data)) }
 func (p *Block) Forget() bool {
 	p.Lock()
 	defer p.Unlock()
-	if !p.verified {
+	if !p.verified || p.saving {
 		return false
 	}
 	p.verified = false

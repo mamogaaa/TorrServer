@@ -503,6 +503,7 @@ func (c *Cache) trimVolatile(t *torrent.Torrent) {
 			for _, b := range c.blocks {
 				if n := b.Ram(); n > 0 {
 					size += n
+					b.Spill()
 					blocks = append(blocks, b)
 				}
 			}

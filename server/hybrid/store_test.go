@@ -142,3 +142,38 @@ func TestTwoViewers(t *testing.T) {
 	s.End(a)
 	s.End(b)
 }
+
+func TestRetryAfterPressure(t *testing.T) {
+	s, h, d := fixture(t)
+	s.reserved = s.hotMax
+	b := &Block{Store: s, Hash: h, Index: 0, Size: MiB, Digest: sha1.Sum(d)}
+	if _, err := b.WriteAt(d, 0); err != nil {
+		t.Fatal(err)
+	}
+	b.MarkComplete()
+	wait := func() {
+		t.Helper()
+		for i := 0; i < 500; i++ {
+			b.RLock()
+			saving := b.saving
+			b.RUnlock()
+			if !saving {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("spill timeout")
+	}
+	wait()
+	if !b.Completion().Complete || s.Has(h, 0) {
+		t.Fatal("expected volatile piece")
+	}
+	s.Lock()
+	s.reserved = 0
+	s.Unlock()
+	b.Spill()
+	wait()
+	if b.Ram() != 0 || !s.Has(h, 0) {
+		t.Fatal("piece did not reach storage")
+	}
+}
