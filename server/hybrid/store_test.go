@@ -1,0 +1,144 @@
+package hybrid
+
+import (
+	"bytes"
+	"crypto/sha1"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/anacrolix/torrent/metainfo"
+)
+
+func fixture(t *testing.T) (*Store, string, []byte) {
+	t.Helper()
+	h := strings.Repeat("a", 40)
+	s, e := Open(t.TempDir(), t.TempDir(), 8*MiB, 16*MiB)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(s.cold, ".ts-volume"), []byte("ts-hybrid-v1"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	d := bytes.Repeat([]byte{123}, MiB)
+	s.Bind(h, &metainfo.Info{PieceLength: MiB, Length: 8 * MiB, Pieces: make([]byte, 8*20)})
+	return s, h, d
+}
+func TestProbeRestartAndRead(t *testing.T) {
+	s, h, d := fixture(t)
+	if err := s.Configure(h, Policy{Background: true}, 16*MiB); err != nil {
+		t.Fatal(err)
+	}
+	v := s.Begin(h, true)
+	if err := s.Put(h, 0, d); err != nil {
+		t.Fatal(err)
+	}
+	if s.Snapshot().Limited || s.Snapshot().Items[h].Started || s.Snapshot().Items[h].Last != 0 {
+		t.Fatal("probe registered as play")
+	}
+	s.End(v)
+	if err := s.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(s.path(h, 0)); err != nil {
+		t.Fatal(err)
+	}
+	s, e := Open(s.hot, s.cold, 8*MiB, 16*MiB)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b, e := s.Read(h, 0, sha1.Sum(d))
+			if e != nil || !bytes.Equal(b, d) {
+				t.Error("wrong bytes", e)
+			}
+		}()
+	}
+	wg.Wait()
+	if s.Snapshot().Reads != 1 {
+		t.Fatal("duplicate reads")
+	}
+}
+func TestPolicyAndFailover(t *testing.T) {
+	s, h, d := fixture(t)
+	for _, p := range []Policy{{}, {Prefetch: true}, {Background: true}, {Background: true, Prefetch: true}} {
+		if e := s.Configure(h, p, 16*MiB); e != nil {
+			t.Fatal(e)
+		}
+		v := s.Begin(h, false)
+		if s.Snapshot().Items[h].Started != p.Background || !s.Snapshot().Critical {
+			t.Fatal(p)
+		}
+		if s.Evict(h) == nil {
+			t.Fatal("evicted active reader")
+		}
+		s.End(v)
+	}
+	if s.Configure(h, Policy{Pin: true}, 16*MiB) == nil {
+		t.Fatal("oversized pin")
+	}
+	if e := s.Put(h, 1, d); e != nil {
+		t.Fatal(e)
+	}
+	os.Remove(filepath.Join(s.cold, ".ts-volume"))
+	if s.drain() == nil {
+		t.Fatal("cold mount not checked")
+	}
+	b, e := s.Read(h, 1, sha1.Sum(d))
+	if e != nil || !bytes.Equal(b, d) {
+		t.Fatal(e)
+	}
+	if !s.Snapshot().Limited || s.Snapshot().Critical {
+		t.Fatal("cooldown")
+	}
+}
+func TestLRU(t *testing.T) {
+	s, h, d := fixture(t)
+	s.coldMax = 5 * MiB
+	for n := 0; n < 5; n++ {
+		k := strings.Repeat(string(rune('a'+n)), 40)
+		s.Bind(k, &metainfo.Info{PieceLength: MiB, Length: MiB, Pieces: make([]byte, 20)})
+		s.items[k].Last = int64(n)
+		s.items[k].Started = true
+		if e := s.Put(k, 0, d); e != nil {
+			t.Fatal(e)
+		}
+		for j := 0; j < 4; j++ {
+			if e := s.drain(); e != nil {
+				t.Fatal(e)
+			}
+		}
+	}
+	if s.items[h].Started || s.Has(h, 0) || s.evictions != 1 {
+		t.Fatal(s.Snapshot())
+	}
+}
+func TestTwoViewers(t *testing.T) {
+	s, h, _ := fixture(t)
+	a := s.Begin(h, false)
+	b := s.Begin(h, false)
+	a.until = time.Time{}
+	b.until = time.Time{}
+	s.Buffer(a, 45)
+	s.Buffer(b, 4)
+	if !s.Snapshot().Critical {
+		t.Fatal("second viewer starved")
+	}
+	s.Buffer(b, 40)
+	s.Buffer(a, 20)
+	if s.Snapshot().Critical {
+		t.Fatal("hysteresis")
+	}
+	s.End(a)
+	s.End(b)
+}

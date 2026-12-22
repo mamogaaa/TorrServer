@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"server/hybrid"
 	"sort"
 	"time"
 
@@ -28,6 +29,9 @@ func InitApiHelper(bt *BTServer) {
 		return
 	}
 	bts = bt
+	if hybrid.Default != nil {
+		go bt.schedule()
+	}
 }
 
 func LoadTorrent(tor *Torrent) *Torrent {
@@ -196,6 +200,9 @@ func RemTorrent(hashHex string) {
 		return
 	}
 
+	if hybrid.Default != nil {
+		hybrid.Default.Remove(hash.HexString())
+	}
 	// Download the torrent before deleting it to get the "closed" status
 	torr := bts.GetTorrent(hash)
 	if torr == nil {
@@ -334,6 +341,9 @@ func dropAllTorrent() {
 }
 
 func Shutdown() {
+	if hybrid.Default != nil {
+		_ = hybrid.Default.Flush()
+	}
 	if sets.Embedded {
 		log.TLogln("Received shutdown (embedded)")
 		if sets.EmbeddedStop != nil {

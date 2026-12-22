@@ -1,0 +1,184 @@
+package hybrid
+
+import (
+	"errors"
+	"sort"
+	"time"
+)
+
+type Session struct {
+	hash  string
+	probe bool
+	until time.Time
+	ready bool
+}
+type View struct {
+	Policy
+	Started                        bool
+	Total, Hot, Cold, Cached, Last int64
+	Readers, Probes                int
+}
+type Stats struct {
+	Enabled, Online, Critical, Limited                                 bool
+	Hot, Cold, HotMax, ColdMax, Hits, Misses, Writes, Reads, Evictions int64
+	Items                                                              map[string]View
+}
+
+func (s *Store) Snapshot() Stats {
+	if s == nil {
+		return Stats{}
+	}
+	s.Lock()
+	defer s.Unlock()
+	z := Stats{Enabled: true, Online: s.online && time.Since(s.heartbeat) < 10*time.Second, HotMax: s.hotMax, ColdMax: s.coldMax, Hits: s.hits, Misses: s.misses, Writes: s.writes, Reads: s.reads, Evictions: s.evictions, Items: map[string]View{}}
+	z.Critical, z.Limited = s.mode()
+	for h, x := range s.items {
+		a, b, c := x.usage()
+		z.Hot += a
+		z.Cold += b
+		z.Items[h] = View{x.Policy, x.Started, x.Total, a, b, c, x.Last, x.readers, x.probes}
+	}
+	return z
+}
+func (s *Store) Configure(h string, p Policy, size int64) error {
+	if !Valid(h) {
+		return errors.New("invalid hash")
+	}
+	s.Lock()
+	defer s.Unlock()
+	if p.Pin {
+		p.Background = true
+		need := size
+		for k, x := range s.items {
+			if k != h && x.Pin {
+				need += x.Total
+			}
+		}
+		if size <= 0 || need > s.coldMax*8/10 {
+			return errors.New("insufficient cache for pin")
+		}
+	}
+	x := s.items[h]
+	if x == nil {
+		x = &Item{Total: size}
+		s.items[h] = x
+	}
+	if x.Purge {
+		return errors.New("cache deletion in progress")
+	}
+	x.Policy = p
+	x.Started = p.Pin || p.Background && x.Total <= s.coldMax*8/10 && (x.Started || x.readers > 0)
+	s.dirty = true
+	return nil
+}
+func (s *Store) Remove(h string) {
+	s.Lock()
+	defer s.Unlock()
+	if x := s.items[h]; x != nil {
+		x.Policy = Policy{}
+		x.Started = false
+		x.Purge = true
+		s.dirty = true
+		s.wake()
+	}
+}
+func (s *Store) Begin(h string, probe bool) *Session {
+	s.Lock()
+	defer s.Unlock()
+	x := s.items[h]
+	if x == nil {
+		return nil
+	}
+	v := &Session{hash: h, probe: probe, until: time.Now().Add(2 * time.Second)}
+	s.sessions[v] = true
+	if probe {
+		x.probes++
+	} else {
+		x.readers++
+		x.Last = time.Now().Unix()
+		if x.Background && x.Total <= s.coldMax*8/10 {
+			x.Started = true
+		}
+		s.dirty = true
+	}
+	return v
+}
+func (s *Store) End(v *Session) {
+	s.Lock()
+	defer s.Unlock()
+	if !s.sessions[v] {
+		return
+	}
+	delete(s.sessions, v)
+	x := s.items[v.hash]
+	if v.probe {
+		x.probes--
+	} else {
+		x.readers--
+		s.grace = time.Now().Add(60 * time.Second)
+	}
+}
+func (s *Store) Buffer(v *Session, seconds float64) {
+	s.Lock()
+	defer s.Unlock()
+	if !s.sessions[v] || v.probe {
+		return
+	}
+	if seconds < 10 {
+		v.ready = false
+	} else if seconds >= 30 {
+		v.ready = true
+	}
+}
+func (s *Store) mode() (critical, limited bool) {
+	limited = time.Now().Before(s.grace)
+	for v := range s.sessions {
+		if !v.probe {
+			limited = true
+			if !v.ready || time.Now().Before(v.until) {
+				critical = true
+			}
+		}
+	}
+	return
+}
+func (s *Store) Policy(h string) Policy {
+	s.Lock()
+	defer s.Unlock()
+	if x := s.items[h]; x != nil {
+		return x.Policy
+	}
+	return Policy{}
+}
+func (s *Store) Evict(h string) error {
+	s.Lock()
+	defer s.Unlock()
+	x := s.items[h]
+	if x == nil || x.Pin || x.readers+x.probes != 0 {
+		return errors.New("busy, pinned or missing")
+	}
+	x.Purge = true
+	x.Started = false
+	s.dirty = true
+	s.wake()
+	return nil
+}
+func (z Stats) Queue() []string {
+	var a []string
+	for h, v := range z.Items {
+		if v.Started && v.Background {
+			a = append(a, h)
+		}
+	}
+	sort.Slice(a, func(i, j int) bool {
+		x, y := z.Items[a[i]], z.Items[a[j]]
+		if (x.Readers > 0) != (y.Readers > 0) {
+			return x.Readers > 0
+		}
+		if x.Last != y.Last {
+			return x.Last > y.Last
+		}
+		return a[i] < a[j]
+	})
+	return a
+}

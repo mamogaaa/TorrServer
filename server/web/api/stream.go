@@ -182,7 +182,7 @@ func stream(c *gin.Context) {
 		return
 	}
 	// preload torrent
-	if preload {
+	if preload && c.Query("intent") != "probe" {
 		torr.Preload(tor, index)
 	}
 	// return stat if query
@@ -307,7 +307,7 @@ func streamNoAuth(c *gin.Context) {
 		return
 	}
 	// preload torrent
-	if preload {
+	if preload && c.Query("intent") != "probe" {
 		torr.Preload(tor, index)
 	}
 	// return m3u if query

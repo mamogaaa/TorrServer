@@ -97,6 +97,8 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 	}
 	// Ensure reader is always closed
 	defer t.CloseReader(reader)
+	probe := req.URL.Query().Get("intent") == "probe" || req.Method == http.MethodHead
+	defer reader.Classify(probe)()
 	// A read waiting for data must end when the client goes away (players drop the
 	// connection on every seek), otherwise the reader outlives the request
 	reader.SetContext(req.Context())
@@ -119,7 +121,7 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 	// Mark as viewed. An existing entry is left alone: rewriting it with its own
 	// TimeCode changes nothing, but costs a DB write (fsync) on every range request,
 	// i.e. on every seek.
-	viewed := false
+	viewed := probe
 	for _, v := range sets.ListViewed(t.Hash().HexString()) {
 		if v.FileIndex == fileID {
 			viewed = true
@@ -178,7 +180,11 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 	// }
 	// http.ServeContent(wrappedResp, req, file.Path(), time.Unix(t.Timestamp, 0), reader)
 
-	http.ServeContent(resp, req, file.Path(), time.Unix(t.Timestamp, 0), newBufferedStreamReader(reader, 1<<20))
+	if probe {
+		http.ServeContent(resp, req, file.Path(), time.Unix(t.Timestamp, 0), reader)
+	} else {
+		http.ServeContent(resp, req, file.Path(), time.Unix(t.Timestamp, 0), newBufferedStreamReader(reader, 1<<20))
+	}
 
 	if sets.BTsets.EnableDebug {
 		if clerr != nil {

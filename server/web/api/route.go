@@ -24,6 +24,8 @@ func SetupRoute(route gin.IRouter) {
 	authorized.POST("/torznab/test", torznabTest)
 
 	authorized.POST("/torrents", torrents)
+	authorized.GET("/hybrid", hybridState)
+	authorized.POST("/hybrid", hybridUpdate)
 
 	authorized.POST("/torrent/upload", torrentUpload)
 

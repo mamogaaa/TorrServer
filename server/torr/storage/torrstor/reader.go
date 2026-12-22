@@ -3,6 +3,7 @@ package torrstor
 import (
 	"context"
 	"io"
+	"server/hybrid"
 	"sync"
 	"time"
 
@@ -23,7 +24,12 @@ type Reader struct {
 
 	// ctx is the lifetime of whoever consumes the data (an HTTP request, ReadFile).
 	// Set once by SetContext before the first Read.
-	ctx context.Context
+	ctx       context.Context
+	Session   *hybrid.Session
+	probe     bool
+	nextCheck time.Time
+	started   time.Time
+	consumed  int64
 
 	// inFlight counts reads and seeks inside the underlying reader; guarded by mu.
 	inFlight int
@@ -77,7 +83,32 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 	if r.file.Torrent() != nil && r.file.Torrent().Info() != nil {
 		r.beginIO()
 		defer r.endIO()
+		if r.cache.blocks != nil && r.Session != nil && !r.probe && time.Now().After(r.nextCheck) {
+			r.nextCheck = time.Now().Add(500 * time.Millisecond)
+			h := r.cache.hash.HexString()
+			ahead := int64(4 * hybrid.MiB)
+			if hybrid.Default.Policy(h).Prefetch {
+				ahead = min(r.cache.capacity*3/4, 128*hybrid.MiB)
+			}
+			if r.readahead != ahead {
+				r.SetReadahead(ahead)
+			}
+			start := r.getReaderPiece()
+			var buffered int64
+			for i := start; i < len(r.cache.blocks) && buffered < ahead; i++ {
+				if !r.cache.blocks[i].Completion().Complete {
+					break
+				}
+				buffered += r.cache.blocks[i].Size
+			}
+			speed := max(128*1024, float64(r.consumed)/max(1, time.Since(r.started).Seconds()))
+			if r.offset+buffered >= r.file.Length() {
+				buffered = int64(speed * 60)
+			}
+			hybrid.Default.Buffer(r.Session, float64(buffered)/speed)
+		}
 		n, err = r.readBackend(p)
+		r.consumed += int64(n)
 
 		// samsung tv fix xvid/divx
 		//if r.offset == 0 && len(p) >= 192 {
@@ -146,7 +177,9 @@ func (r *Reader) Close() {
 	if len(r.file.Torrent().Files()) > 0 {
 		r.Reader.Close()
 	}
-	go r.cache.getRemPieces()
+	if r.cache.blocks == nil {
+		go r.cache.getRemPieces()
+	}
 }
 
 func (r *Reader) getPiecesRange() Range {
@@ -245,4 +278,17 @@ func (r *Reader) readerOff() {
 
 func (r *Reader) getUseReaders() int {
 	return r.cache.GetUseReaders()
+}
+
+func (r *Reader) Classify(probe bool) func() {
+	if r.cache.blocks == nil {
+		return func() {}
+	}
+	r.probe = probe
+	if probe {
+		r.SetReadahead(0)
+	}
+	r.started = time.Now()
+	r.Session = hybrid.Default.Begin(r.cache.hash.HexString(), probe)
+	return func() { hybrid.Default.End(r.Session) }
 }

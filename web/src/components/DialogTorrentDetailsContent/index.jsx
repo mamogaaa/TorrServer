@@ -1,3 +1,4 @@
+import Hybrid from './Hybrid'
 import { NoImageIcon } from 'icons'
 import { humanizeSize, removeRedundantCharacters } from 'utils/Utils'
 import { useEffect, useState } from 'react'
@@ -192,6 +193,7 @@ export default function DialogTorrentDetailsContent({ closeDialog, torrent }) {
 
                 <Divider />
 
+                <Hybrid hash={hash} />
                 <TorrentFunctions
                   hash={hash}
                   viewedFileList={viewedFileList}

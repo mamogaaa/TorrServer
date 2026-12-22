@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"server/hybrid"
 	"sync"
 	"time"
 
@@ -137,6 +138,10 @@ func (bt *BTServer) configure() {
 	if settings.BTsets.UploadRateLimit > 0 {
 		bt.config.Seed = true
 		bt.config.UploadRateLimiter = utils.Limit(settings.BTsets.UploadRateLimit * 1024)
+	}
+	if hybrid.Default != nil {
+		bt.config.Seed = !bt.config.NoUpload
+		bt.config.UploadRateLimiter = uploadLimiter(settings.BTsets.UploadRateLimit)
 	}
 	if settings.TorAddr != "" {
 		log.Println("Set listen addr", settings.TorAddr)

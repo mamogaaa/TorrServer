@@ -1,0 +1,500 @@
+// Package hybrid shares verified BitTorrent pieces across readers and restarts.
+// Only the cold worker touches the network filesystem for writes.
+package hybrid
+
+import (
+	"crypto/sha1"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/anacrolix/torrent/metainfo"
+	"golang.org/x/sync/singleflight"
+)
+
+const MiB = 1 << 20
+
+type Policy struct {
+	Prefetch   bool
+	Background bool
+	Pin        bool
+}
+type Item struct {
+	Policy
+	Started     bool
+	Last        int64
+	Total, Unit int64
+	// H = hot only, B = both, C = cold only. Position is the piece index.
+	Locations         []byte
+	Purge             bool
+	readers, probes   int
+	hot, cold, cached int64
+}
+type Store struct {
+	saveMu      sync.Mutex
+	BeforePurge func(string)
+	heartbeat   time.Time
+	reserved    int64
+
+	sync.Mutex
+	items                                  map[string]*Item
+	hot, cold                              string
+	hotMax, coldMax                        int64
+	online, dirty, cleaning                bool
+	sessions                               map[*Session]bool
+	grace                                  time.Time
+	hits, misses, writes, reads, evictions int64
+	flight                                 singleflight.Group
+	lanes                                  chan struct{}
+	memory                                 map[string][]byte
+	memorySize                             int
+	changed                                chan struct{}
+}
+
+var Default *Store
+
+func Open(hot, cold string, hotMax, coldMax int64) (*Store, error) {
+	if hot == "" || cold == "" || hot == cold || hotMax < 8*MiB || coldMax < hotMax {
+		return nil, errors.New("invalid hybrid paths or capacity")
+	}
+	if err := os.MkdirAll(hot, 0700); err != nil {
+		return nil, err
+	}
+	s := &Store{hot: hot, cold: cold, hotMax: hotMax, coldMax: coldMax, items: map[string]*Item{}, sessions: map[*Session]bool{}, lanes: make(chan struct{}, 4), memory: map[string][]byte{}, changed: make(chan struct{}, 1)}
+	b, err := os.ReadFile(filepath.Join(hot, "index.json"))
+	if err == nil {
+		if err = json.Unmarshal(b, &s.items); err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	for h, x := range s.items {
+		if !Valid(h) || x == nil {
+			return nil, errors.New("bad hybrid index")
+		}
+		for i, v := range x.Locations {
+			if v == 'H' || v == 'B' {
+				if st, e := os.Stat(s.path(h, i)); e != nil || st.Size() != x.size(i) {
+					if v == 'H' {
+						x.Locations[i] = 0
+					} else {
+						x.Locations[i] = 'C'
+					}
+					s.dirty = true
+				}
+			}
+		}
+		for i, v := range x.Locations {
+			x.Locations[i] = 0
+			x.set(i, v)
+		}
+	}
+	return s, nil
+}
+func Valid(h string) bool                    { return len(h) == 40 && strings.Trim(h, "0123456789abcdef") == "" }
+func (s *Store) path(h string, i int) string { return filepath.Join(s.hot, h, fmt.Sprint(i)) }
+func (s *Store) Flush() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	s.Lock()
+	if !s.dirty {
+		s.Unlock()
+		return nil
+	}
+	b, e := json.Marshal(s.items)
+	s.dirty = false
+	s.Unlock()
+	if e == nil {
+		e = atomicFile(filepath.Join(s.hot, "index.json"), b)
+	}
+	if e != nil {
+		s.Lock()
+		s.dirty = true
+		s.Unlock()
+	}
+	return e
+}
+func atomicFile(path string, b []byte) error {
+	f, e := os.CreateTemp(filepath.Dir(path), ".tmp-")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	_, e = f.Write(b)
+	if e == nil {
+		e = f.Sync()
+	}
+	ce := f.Close()
+	if e == nil {
+		e = ce
+	}
+	if e != nil {
+		return e
+	}
+	return os.Rename(f.Name(), path)
+}
+func (s *Store) Run() {
+	go func() {
+		for range time.Tick(time.Second) {
+			if e := s.Flush(); e != nil {
+				log.Print("hybrid index: ", e)
+			}
+		}
+	}()
+	go func() {
+		for {
+			select {
+			case <-s.changed:
+			case <-time.After(2 * time.Second):
+			}
+			// Merge adjacent arrivals into larger NFS writes.
+			time.Sleep(80 * time.Millisecond)
+			if e := s.drain(); e != nil {
+				s.Lock()
+				if s.online {
+					log.Print("cold storage: ", e)
+				}
+				s.online = false
+				s.Unlock()
+				time.Sleep(3 * time.Second)
+			}
+		}
+	}()
+}
+func (s *Store) wake() {
+	select {
+	case s.changed <- struct{}{}:
+	default:
+	}
+}
+func (s *Store) Bind(h string, info *metainfo.Info) {
+	s.Lock()
+	defer s.Unlock()
+	x := s.items[h]
+	if x == nil {
+		x = &Item{}
+		s.items[h] = x
+	}
+	if x.Unit == 0 {
+		x.Unit = info.PieceLength
+		x.Total = info.TotalLength()
+		x.Locations = make([]byte, info.NumPieces())
+		s.dirty = true
+	}
+}
+func (x *Item) size(i int) int64             { return min(x.Unit, x.Total-int64(i)*x.Unit) }
+func (x *Item) usage() (int64, int64, int64) { return x.hot, x.cold, x.cached }
+func (x *Item) set(i int, v byte) {
+	n := x.size(i)
+	account := func(loc byte, n int64) {
+		if loc == 0 {
+			return
+		}
+		x.cached += n
+		if loc != 'C' {
+			x.hot += n
+		}
+		if loc != 'H' {
+			x.cold += n
+		}
+	}
+	account(x.Locations[i], -n)
+	x.Locations[i] = v
+	account(v, n)
+}
+func (s *Store) usage() (int64, int64) {
+	var a, b int64
+	for _, x := range s.items {
+		h, c, _ := x.usage()
+		a += h
+		b += c
+	}
+	return a, b
+}
+func (s *Store) Has(h string, i int) bool {
+	s.Lock()
+	defer s.Unlock()
+	x := s.items[h]
+	return x != nil && !x.Purge && i < len(x.Locations) && x.Locations[i] != 0
+}
+func (s *Store) Put(h string, i int, data []byte) error {
+	s.Lock()
+	x := s.items[h]
+	if x == nil || x.Purge || i >= len(x.Locations) || int64(len(data)) != x.size(i) {
+		s.Unlock()
+		return errors.New("invalid piece")
+	}
+	if x.Locations[i] != 0 {
+		s.Unlock()
+		return nil
+	}
+	hot, _ := s.usage()
+	if hot+s.reserved+int64(len(data)) > s.hotMax || x.readers == 0 && hot+s.reserved >= s.hotMax*3/4 {
+		s.Unlock()
+		return errors.New("hot cache full")
+	}
+	s.reserved += int64(len(data))
+	s.Unlock()
+	defer func() { s.Lock(); s.reserved -= int64(len(data)); s.Unlock() }()
+	p := s.path(h, i)
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		return err
+	}
+	if err := atomicFile(p, data); err != nil {
+		return err
+	}
+	s.Lock()
+	defer s.Unlock()
+	if s.items[h] != x || x.Purge {
+		return errors.New("evicted")
+	}
+	x.set(i, 'H')
+	s.writes++
+	s.dirty = true
+	s.wake()
+	return nil
+}
+func (s *Store) Read(h string, i int, want metainfo.Hash) ([]byte, error) {
+	key := s.path(h, i)
+	s.Lock()
+	b := s.memory[key]
+	if b != nil {
+		s.hits++
+	}
+	s.Unlock()
+	if b != nil {
+		return b, nil
+	}
+	raw, e, _ := s.flight.Do(key, func() (any, error) {
+		s.Lock()
+		if data := s.memory[key]; data != nil {
+			s.hits++
+			s.Unlock()
+			return data, nil
+		}
+		x := s.items[h]
+		if x == nil || i >= len(x.Locations) || x.Locations[i] == 0 {
+			s.Unlock()
+			return nil, os.ErrNotExist
+		}
+		loc, n, off := x.Locations[i], x.size(i), int64(i)*x.Unit
+		s.Unlock()
+		var b []byte
+		if loc != 'C' {
+			b, _ = os.ReadFile(key)
+		}
+		if (int64(len(b)) != n || sha1.Sum(b) != want) && loc != 'H' {
+			ch := make(chan []byte, 1)
+			select {
+			case s.lanes <- struct{}{}:
+				go func() {
+					defer func() { <-s.lanes }()
+					f, err := os.Open(filepath.Join(s.cold, h+".data"))
+					if err != nil {
+						ch <- nil
+						return
+					}
+					defer f.Close()
+					d := make([]byte, n)
+					_, err = f.ReadAt(d, off)
+					if err != nil {
+						d = nil
+					}
+					ch <- d
+				}()
+			default:
+				return nil, errors.New("cold queue busy")
+			}
+			select {
+			case b = <-ch:
+			case <-time.After(3 * time.Second):
+				return nil, errors.New("cold read timeout")
+			}
+		}
+		valid := int64(len(b)) == n && sha1.Sum(b) == want
+		s.Lock()
+		defer s.Unlock()
+		if !valid {
+			s.misses++
+			return nil, io.ErrUnexpectedEOF
+		}
+		s.reads++
+		if s.memorySize+len(b) > 64*MiB {
+			s.memory = map[string][]byte{}
+			s.memorySize = 0
+		}
+		s.memory[key] = b
+		s.memorySize += len(b)
+		return b, nil
+	})
+	if e != nil {
+		return nil, e
+	}
+	return raw.([]byte), nil
+}
+func (s *Store) Invalidate(h string, i int) {
+	s.Lock()
+	defer s.Unlock()
+	if x := s.items[h]; x != nil && i < len(x.Locations) {
+		x.set(i, 0)
+		s.dirty = true
+	}
+}
+func (s *Store) drain() error {
+	b, e := os.ReadFile(filepath.Join(s.cold, ".ts-volume"))
+	if e != nil || strings.TrimSpace(string(b)) != "ts-hybrid-v1" {
+		return errors.New("cold volume not mounted")
+	}
+	s.Lock()
+	s.online = true
+	s.heartbeat = time.Now()
+	hot, cold := s.usage()
+	if cold >= s.coldMax*9/10 {
+		s.cleaning = true
+	}
+	if cold <= s.coldMax*8/10 {
+		s.cleaning = false
+	}
+	keys := make([]string, 0, len(s.items))
+	for k := range s.items {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return s.items[keys[i]].Last < s.items[keys[j]].Last })
+	for _, h := range keys {
+		x := s.items[h]
+		_, cached, _ := x.usage()
+		if x.readers+x.probes == 0 && (x.Purge || s.cleaning && !x.Pin && cached > 0) {
+			x.Purge = true
+			x.Started = false
+			s.dirty = true
+			s.Unlock()
+			if e := s.Flush(); e != nil {
+				return e
+			}
+			if s.BeforePurge != nil {
+				s.BeforePurge(h)
+			}
+			if e = os.Remove(filepath.Join(s.cold, h+".data")); e != nil && !os.IsNotExist(e) {
+				return e
+			}
+			if e = os.RemoveAll(filepath.Join(s.hot, h)); e != nil {
+				return e
+			}
+			s.Lock()
+			for i := range x.Locations {
+				key := s.path(h, i)
+				s.memorySize -= len(s.memory[key])
+				delete(s.memory, key)
+			}
+			clear(x.Locations)
+			x.hot = 0
+			x.cold = 0
+			x.cached = 0
+			x.Purge = false
+			x.Last = 0
+			s.evictions++
+			s.dirty = true
+			s.Unlock()
+			s.wake()
+			return nil
+		}
+	}
+	if hot > s.hotMax/2 {
+		var unlink []string
+		for _, h := range keys {
+			x := s.items[h]
+			if x.readers+x.probes > 0 && hot < s.hotMax*3/4 {
+				continue
+			}
+			for i, v := range x.Locations {
+				if v == 'B' {
+					x.set(i, 'C')
+					hot -= x.size(i)
+					unlink = append(unlink, s.path(h, i))
+					s.dirty = true
+					if hot <= s.hotMax*4/10 {
+						break
+					}
+				}
+			}
+			if hot <= s.hotMax*4/10 {
+				break
+			}
+		}
+		if len(unlink) > 0 {
+			s.Unlock()
+			if e := s.Flush(); e != nil {
+				return e
+			}
+			for _, p := range unlink {
+				os.Remove(p)
+			}
+			s.wake()
+			return nil
+		}
+	}
+	for _, h := range keys {
+		x := s.items[h]
+		for i, v := range x.Locations {
+			if v != 'H' {
+				continue
+			}
+			j := i + 1
+			for j < len(x.Locations) && x.Locations[j] == 'H' && int64(j-i+1)*x.Unit <= 32*MiB {
+				j++
+			}
+			if cold+int64(j-i)*x.Unit > s.coldMax {
+				s.Unlock()
+				return errors.New("cold quota")
+			}
+			playing := len(s.sessions) > 0
+			s.Unlock()
+			if playing {
+				time.Sleep(300 * time.Millisecond)
+			}
+			f, e := os.OpenFile(filepath.Join(s.cold, h+".data"), os.O_CREATE|os.O_WRONLY, 0600)
+			if e != nil {
+				return e
+			}
+			defer f.Close()
+			buf := make([]byte, 0, int64(j-i)*x.Unit)
+			for k := i; k < j; k++ {
+				part, e := os.ReadFile(s.path(h, k))
+				if e != nil {
+					return e
+				}
+				if int64(len(part)) != x.size(k) {
+					return io.ErrUnexpectedEOF
+				}
+				buf = append(buf, part...)
+			}
+			if _, e = f.WriteAt(buf, int64(i)*x.Unit); e != nil {
+				return e
+			}
+			if e = f.Sync(); e != nil {
+				return e
+			}
+			s.Lock()
+			for k := i; k < j; k++ {
+				if x.Locations[k] == 'H' {
+					x.set(k, 'B')
+				}
+			}
+			s.dirty = true
+			s.Unlock()
+			s.wake()
+			return nil
+		}
+	}
+	s.Unlock()
+	return nil
+}

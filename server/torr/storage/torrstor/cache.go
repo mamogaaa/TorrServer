@@ -3,6 +3,7 @@ package torrstor
 import (
 	"os"
 	"path/filepath"
+	"server/hybrid"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -21,7 +22,9 @@ import (
 
 type Cache struct {
 	storage.TorrentImpl
-	storage *Storage
+	storage   *Storage
+	blocks    []*hybrid.Block
+	watchOnce sync.Once
 
 	// filled is the eviction input: memory the pieces occupy (allocated buffers in RAM mode),
 	// recomputed by getRemPieces. It is not the downloaded byte count (see GetState).
@@ -73,6 +76,15 @@ func (c *Cache) Init(info *metainfo.Info, hash metainfo.Hash) {
 	c.pieceCount = info.NumPieces()
 	c.hash = hash
 
+	if hybrid.Default != nil && len(info.Pieces) == c.pieceCount*20 {
+		hybrid.Default.Bind(hash.HexString(), info)
+		c.blocks = make([]*hybrid.Block, c.pieceCount)
+		for i := range c.blocks {
+			m := info.Piece(i)
+			c.blocks[i] = &hybrid.Block{Store: hybrid.Default, Hash: hash.HexString(), Index: i, Size: m.Length(), Digest: m.Hash()}
+		}
+		return
+	}
 	if settings.BTsets.UseDisk {
 		name := filepath.Join(settings.BTsets.TorrentsSavePath, hash.HexString())
 		err := os.MkdirAll(name, 0o777)
@@ -116,6 +128,10 @@ func (c *Cache) SetTorrent(torr *torrent.Torrent) {
 	if c == nil {
 		return
 	}
+	if c.blocks != nil {
+		c.watchOnce.Do(func() { c.torrent = torr; go c.trimVolatile(torr) })
+		return
+	}
 	c.torrent = torr
 }
 
@@ -136,6 +152,9 @@ func (c *Cache) readersSnapshot() []*Reader {
 }
 
 func (c *Cache) Piece(m metainfo.Piece) storage.PieceImpl {
+	if c.blocks != nil {
+		return c.blocks[m.Index()]
+	}
 	if val, ok := c.getPieces()[m.Index()]; ok {
 		return val
 	}
@@ -183,6 +202,9 @@ func (c *Cache) removePiece(piece *Piece) {
 }
 
 func (c *Cache) AdjustRA(readahead int64) {
+	if c != nil && c.blocks != nil {
+		return
+	}
 	if c == nil {
 		return
 	}
@@ -213,6 +235,12 @@ func (c *Cache) GetState() *state.CacheState {
 		}
 	}
 
+	for i, b := range c.blocks {
+		if b.Completion().Complete {
+			fill += b.Size
+			piecesState[i] = state.ItemState{Id: i, Size: b.Size, Length: b.Size, Completed: true}
+		}
+	}
 	readersState := make([]*state.ReaderState, 0)
 
 	for _, r := range c.readersSnapshot() {
@@ -417,6 +445,9 @@ func (c *Cache) CloseReader(r *Reader) {
 }
 
 func (c *Cache) clearPriority() {
+	if c.blocks != nil {
+		return
+	}
 	if c.torrent == nil {
 		return
 	}
@@ -455,4 +486,39 @@ func (c *Cache) GetCapacity() int64 {
 		return 0
 	}
 	return c.capacity
+}
+
+// Under SSD pressure retain recent volatile pieces but bound their lifetime.
+// The torrent engine must learn about every RAM-only eviction.
+func (c *Cache) trimVolatile(t *torrent.Torrent) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.Closed():
+			return
+		case <-ticker.C:
+			var size int64
+			var blocks []*hybrid.Block
+			for _, b := range c.blocks {
+				if n := b.Ram(); n > 0 {
+					size += n
+					blocks = append(blocks, b)
+				}
+			}
+			if size <= c.capacity {
+				continue
+			}
+			sort.Slice(blocks, func(i, j int) bool { return blocks[i].Age() < blocks[j].Age() })
+			for _, b := range blocks {
+				if size <= c.capacity {
+					break
+				}
+				if b.Forget() {
+					size -= b.Size
+					t.Piece(b.Index).UpdateCompletion()
+				}
+			}
+		}
+	}
 }
