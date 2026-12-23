@@ -37,7 +37,15 @@ type flow struct {
 	fromCache, explicitRate                                  bool
 	cancel                                                   func()
 }
+type playbackSpan struct {
+	sid                  string
+	generation           uint64
+	explicit             bool
+	fileStart, end, size int64
+	until                time.Time
+}
 type streamPlanner struct {
+	playback []playbackSpan
 	sync.Mutex
 	flows        map[*flow]bool
 	generations  map[string]uint64
@@ -324,7 +332,7 @@ func (c *Cache) streamState(s *state.CacheState) {
 		return
 	}
 	s.DialQueue, s.DialAttempts, s.DialRotations = c.torrent.StreamDials()
-	s.DialStarvedRotations, s.DialPreferred = c.torrent.StreamDialProgress()
+	s.DialStarvedRotations, s.DialPreferred, s.DialIdleCredits = c.torrent.StreamDialProgress()
 	s.DHTLookups, s.DHTValues, s.DHTErrors = c.torrent.StreamDiscovery()
 	s.BlockRetries = c.torrent.StreamRetries()
 	pending := c.torrent.StreamPending()
@@ -396,6 +404,7 @@ func (c *Cache) replan(now time.Time) {
 	spare = spare && p.net > 1.2*float64(required) && (shadow || hybrid.Default.SpareCapacity())
 	sBytes := t.StreamBytes()
 	pref := hybrid.Default.Policy(c.hash.HexString()).Prefetch
+	coldHead := map[uint64]bool{}
 	for _, f := range flows {
 		if f.pos < 0 || f.pos >= f.fileEnd {
 			if !shadow {
@@ -482,6 +491,9 @@ func (c *Cache) replan(now time.Time) {
 		if active && f.video() && f.confirmed >= min(512*1024, unit) && row.WaitMS >= 120 && row.BufferMS == 0 && p.net < .85*float64(required) {
 			underfed[f.group] = true
 		}
+		if active && f.video() && f.waiting && f.sent == 0 && buffered == 0 {
+			coldHead[f.group] = true
+		}
 		if streamStarved(row) {
 			starved[f.group] = true
 		}
@@ -561,7 +573,7 @@ func (c *Cache) replan(now time.Time) {
 			}
 			return indices[a] < indices[b]
 		})
-		lanes = append(lanes, torrent.StreamLane{ID: id, Pieces: indices, Starved: starved[id], Underfed: underfed[id]})
+		lanes = append(lanes, torrent.StreamLane{ID: id, ColdHead: coldHead[id], Pieces: indices, Starved: starved[id], Underfed: underfed[id]})
 	}
 	sort.Slice(lanes, func(i, j int) bool { return lanes[i].ID < lanes[j].ID })
 	byPiece := map[int]uint64{}
@@ -569,4 +581,67 @@ func (c *Cache) replan(now time.Time) {
 		byPiece[k] = v.Owner
 	}
 	t.SetStreamPlan(prios, lanes, byPiece, offsets)
+}
+
+// Join only exactly adjacent, delivered ranges with an explicit viewer
+// identity. A repeated sniff, old generation or parallel position contributes
+// no bytes to another position. Keep a bounded, short-lived set per torrent.
+func (p *streamPlanner) delivered(f *flow, fileStart, end, n, threshold int64, now time.Time) bool {
+	if f.stale || f.closed || !f.video() || n <= 0 {
+		return false
+	}
+	if n >= threshold {
+		return true
+	}
+	if f.sid == "" {
+		return false
+	}
+	span := playbackSpan{f.sid, f.generation, f.explicit, fileStart, end, n, now.Add(8 * time.Second)}
+	keep := p.playback[:0]
+	for _, prev := range p.playback {
+		if !now.Before(prev.until) {
+			continue
+		}
+		if prev.sid == span.sid && prev.generation == span.generation && prev.explicit == span.explicit && prev.fileStart == fileStart {
+			if prev.end == end-n {
+				span.size = max(span.size, prev.size+n)
+				continue
+			}
+			if prev.end == end {
+				span.size = max(span.size, prev.size)
+				continue
+			}
+		}
+		keep = append(keep, prev)
+	}
+	p.playback = keep
+	if span.size >= threshold {
+		return true
+	}
+	if len(keep) >= 64 {
+		copy(keep, keep[1:])
+		keep = keep[:len(keep)-1]
+	}
+	p.playback = append(keep, span)
+	return false
+}
+
+// Called once on threshold crossing, or after a short successful response.
+// Do not use the backend read counter, which also includes MIME probes.
+func (r *Reader) ConfirmDelivery(n, threshold int64) bool {
+	if r.probe || n <= 0 {
+		return false
+	}
+	if r.flow != nil {
+		p := &r.cache.planner
+		p.Lock()
+		ok := p.delivered(r.flow, r.file.Offset(), r.flow.pos, n, threshold, time.Now())
+		p.Unlock()
+		if !ok {
+			return false
+		}
+	} else if n < threshold {
+		return false
+	}
+	return r.Session == nil || hybrid.Default.ConfirmPlayback(r.Session)
 }

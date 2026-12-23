@@ -14,6 +14,8 @@ type dialJob struct {
 	source peerSource
 }
 type streamDialer struct {
+	lastGrant  time.Time
+	saved      int64
 	nextLookup time.Time
 	history    streamHistory
 	queue      []dialJob
@@ -50,6 +52,37 @@ func (d *streamDialer) next(now time.Time) int {
 	}
 	return pick
 }
+
+// Retain up to 12 unused grants beyond the ordinary 10-token bucket.
+// The only producer is a gap between grants longer than a full bucket.
+// Credit belongs to the client, not to an HTTP range or torrent. A seek
+// cannot refill the reserve, and sustained dialing stays at 10 per second.
+func (d *streamDialer) recharge(now time.Time) {
+	if d.lastGrant.IsZero() {
+		d.saved = 12
+	} else if gap := now.Sub(d.lastGrant) - time.Second; gap > 0 {
+		d.saved = min(12, d.saved+int64(gap/(100*time.Millisecond)))
+	}
+	d.lastGrant = now
+}
+
+// Called with the client lock after fair selection. Never move a video
+// ahead of another swarm or consume an ordinary background turn.
+func (d *streamDialer) spend(t *Torrent, now time.Time) bool {
+	if d.saved == 0 || len(t.conns) >= 4 || !now.Before(t.stream.dialUntil) {
+		return false
+	}
+	for _, l := range t.stream.lanes {
+		if l.ColdHead {
+			d.saved--
+			d.lastGrant = now
+			t.stream.idleDials++
+			return true
+		}
+	}
+	return false
+}
+
 func (cl *Client) dispatchDials() {
 	d := &cl.streamDials
 	for {
@@ -63,10 +96,15 @@ func (cl *Client) dispatchDials() {
 			cl.unlock()
 			return
 		}
+		d.recharge(time.Now())
+		granted := false
 		for len(d.queue) > 0 {
 			now := time.Now()
 			i := d.next(now)
 			if !d.queue[i].t.closed.IsSet() {
+				if granted && !d.spend(d.queue[i].t, now) {
+					break
+				}
 				i = d.preferRediscovered(i, now)
 			}
 			j := d.queue[i]
@@ -81,7 +119,7 @@ func (cl *Client) dispatchDials() {
 			j.t.stream.lastDial = d.seq
 			j.t.stream.attempts++
 			go cl.outgoingConnection(j.t, j.addr, j.source)
-			break
+			granted = true
 		}
 		more := len(d.queue) != 0
 		d.running = more
@@ -132,8 +170,8 @@ func (t *Torrent) StreamDials() (queued int, total, rotations uint64) {
 }
 
 // StreamDialProgress reports aggregate counters only, with no peer identifiers.
-func (t *Torrent) StreamDialProgress() (starved, preferred uint64) {
+func (t *Torrent) StreamDialProgress() (starved, preferred, idleDials uint64) {
 	t.cl.rLock()
 	defer t.cl.rUnlock()
-	return t.stream.starvedRotations, t.stream.preferred
+	return t.stream.starvedRotations, t.stream.preferred, t.stream.idleDials
 }

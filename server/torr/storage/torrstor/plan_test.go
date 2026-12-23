@@ -259,3 +259,61 @@ func TestStreamPlanRespectsRangeEnd(t *testing.T) {
 		t.Fatalf("unserved read %+v", s.Plan)
 	}
 }
+
+func TestAdjacentPlaybackRanges(t *testing.T) {
+	var p streamPlanner
+	now := time.Now()
+	f := flow{kind: "playback", sid: "s", explicit: true, generation: 1}
+	add := func(end int64) bool { return p.delivered(&f, 0, end, 128, 512, now) }
+	for i := 0; i < 8; i++ {
+		if add(128) {
+			t.Fatal("repeated sniff")
+		}
+	}
+	if add(256) || add(384) {
+		t.Fatal("premature")
+	}
+	f.generation = 2
+	if add(512) {
+		t.Fatal("different generation")
+	}
+	f.generation = 1
+	f.sid = "another"
+	if add(512) {
+		t.Fatal("another viewer")
+	}
+	f.sid = "s"
+	if p.delivered(&f, 32, 512, 128, 512, now) {
+		t.Fatal("another file")
+	}
+	if !add(512) {
+		t.Fatal("adjacent ranges")
+	}
+	for i := int64(1); i <= 3; i++ {
+		if add(i * 128) {
+			t.Fatal("unexpected")
+		}
+	}
+	now = now.Add(10 * time.Second)
+	if add(512) {
+		t.Fatal("expired span")
+	}
+	f.sid = ""
+	for i := int64(1); i < 10; i++ {
+		if add(i * 128) {
+			t.Fatal("anonymous cross-request join")
+		}
+	}
+	f.stale = true
+	if p.delivered(&f, 0, 512, 512, 512, now) {
+		t.Fatal("stale")
+	}
+	f.stale = false
+	for i := 0; i < 500; i++ {
+		f.sid = fmt.Sprint(i)
+		add(128)
+	}
+	if len(p.playback) > 64 {
+		t.Fatal("unbounded storage")
+	}
+}

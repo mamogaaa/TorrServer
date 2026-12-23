@@ -315,7 +315,7 @@ func (r *Reader) Classify(probe bool) func() {
 		r.SetReadahead(0)
 	}
 	r.started = time.Now()
-	r.Session = hybrid.Default.Begin(r.cache.hash.HexString(), probe)
+	r.Session = hybrid.Default.OpenReader(r.cache.hash.HexString(), probe)
 	return func() { hybrid.Default.End(r.Session) }
 }
 func (r *Reader) Planned() bool { return r.flow != nil && !shadow }

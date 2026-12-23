@@ -181,3 +181,34 @@ each invocation. Run from the repository root with Python assertions on.
 - `python3 tools/stream_large.py TEMP_DIR --qa QA_HOST --seconds 12 --latency 120 --rate 18`
   exercises the decoder on that same paced source. Use without latency to
   repeat the original LAN measurement.
+
+## Cold requests and playback confirmation
+
+The first byte has immediate scheduling priority. Auto and the viewed
+marker require successful delivery of 512 KiB to the HTTP writer, or the
+whole file for a shorter file. This is a consumption heuristic. A client
+that inspects a large amount of media should send `intent=probe`, even
+if it uses the same URL for ordinary playback.
+
+A sequence of smaller single ranges can meet that threshold if each
+starts exactly after the previous range and uses the same file, nonempty
+`sid` and generation. At most 64 candidate spans are retained per torrent.
+They expire after eight seconds without a matching range. Repeated reads
+of the same header do not advance the count. Anonymous requests confirm
+independently. A rejected request, multipart response or aborted write
+before the threshold cannot register a view. Pin remains unconditional.
+Changing policy during a tentative read does not by itself start Auto.
+
+The global dial queue can retain 12 extra attempts after idle time. It
+spends them only for a video awaiting its first data with fewer than four
+connected peers, after selecting a swarm by the ordinary fair scheduler.
+This credit is shared across all torrents. A new range does not reset
+it. Continuous operation retains the existing ten attempts per second
+and per-torrent connection limits. The cache snapshot field
+`DialIdleCredits` counts credits spent since the torrent was opened.
+
+On a fresh, isolated QA instance with background completion paused by
+the host guard, run `python3 tools/stream_delivery.py --qa QA_HOST`.
+It uses a private fixture, verifies a probe and a read through a short
+last piece, disconnects the only source, and checks reuse, viewed status
+and Auto through the HTTP API. The peer port defaults to 18871.

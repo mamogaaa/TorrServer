@@ -429,3 +429,36 @@ func TestBackgroundHostGuard(t *testing.T) {
 		t.Fatal("opt-in required")
 	}
 }
+
+func TestDeliveryGatesAuto(t *testing.T) {
+	s, h, _ := fixture(t)
+	v := s.OpenReader(h, false)
+	z := s.Snapshot()
+	if !z.Critical || z.Items[h].Readers != 1 || z.Items[h].Last != 0 || z.Items[h].Started {
+		t.Fatal(z)
+	}
+	if err := s.Configure(h, s.Policy(h), 8*MiB); err != nil {
+		t.Fatal(err)
+	}
+	if s.Snapshot().Items[h].Started {
+		t.Fatal("policy change promoted sniff")
+	}
+	s.End(v)
+	if s.ConfirmPlayback(v) || s.Snapshot().Limited {
+		t.Fatal("short range left playback behind")
+	}
+	probe := s.OpenReader(h, true)
+	if s.ConfirmPlayback(probe) {
+		t.Fatal("probe promoted")
+	}
+	s.End(probe)
+	real := s.OpenReader(h, false)
+	if !s.ConfirmPlayback(real) || s.ConfirmPlayback(real) {
+		t.Fatal("confirmation must be once per reader")
+	}
+	s.End(real)
+	z = s.Snapshot()
+	if !z.Items[h].Started || z.Items[h].Last == 0 || !z.Limited || z.Critical || z.Items[h].Readers != 0 {
+		t.Fatal(z)
+	}
+}

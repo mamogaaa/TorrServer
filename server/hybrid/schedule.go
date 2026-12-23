@@ -7,12 +7,13 @@ import (
 )
 
 type Session struct {
-	near  bool
-	idle  bool
-	hash  string
-	probe bool
-	until time.Time
-	ready bool
+	confirmed bool
+	near      bool
+	idle      bool
+	hash      string
+	probe     bool
+	until     time.Time
+	ready     bool
 }
 type View struct {
 	Policy
@@ -76,7 +77,7 @@ func (s *Store) Configure(h string, p Policy, size int64) error {
 	}
 	x.Policy = p
 	x.Explicit = true
-	x.Started = p.Pin || p.Background && x.Total <= s.coldMax*8/10 && (x.Started || x.readers > 0 || time.Now().Before(x.playingUntil))
+	x.Started = p.Pin || p.Background && x.Total <= s.coldMax*8/10 && (x.Started || s.hasPlayback(h) || time.Now().Before(x.playingUntil))
 	s.dirty = true
 	return nil
 }
@@ -92,7 +93,19 @@ func (s *Store) Remove(h string) {
 		s.wake()
 	}
 }
+
+// Begin is for callers that already know this is a real playback or a probe.
 func (s *Store) Begin(h string, probe bool) *Session {
+	v := s.OpenReader(h, probe)
+	if !probe {
+		s.ConfirmPlayback(v)
+	}
+	return v
+}
+
+// OpenReader protects the data and gives even the first byte a streaming
+// budget. A header sniff or failed range must not enroll a torrent in Auto.
+func (s *Store) OpenReader(h string, probe bool) *Session {
 	s.Lock()
 	defer s.Unlock()
 	x := s.items[h]
@@ -105,13 +118,37 @@ func (s *Store) Begin(h string, probe bool) *Session {
 		x.probes++
 	} else {
 		x.readers++
-		x.Last = time.Now().Unix()
-		if x.Background && x.Total <= s.coldMax*8/10 {
-			x.Started = true
-		}
-		s.dirty = true
 	}
 	return v
+}
+
+// Caller holds the store lock.
+func (s *Store) hasPlayback(h string) bool {
+	for v := range s.sessions {
+		if v.hash == h && v.confirmed {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) ConfirmPlayback(v *Session) bool {
+	s.Lock()
+	defer s.Unlock()
+	if v == nil || !s.sessions[v] || v.probe || v.confirmed {
+		return false
+	}
+	x := s.items[v.hash]
+	if x == nil || x.Purge {
+		return false
+	}
+	v.confirmed = true
+	x.Last = time.Now().Unix()
+	if x.Background && x.Total <= s.coldMax*8/10 {
+		x.Started = true
+	}
+	s.dirty = true
+	return true
 }
 func (s *Store) End(v *Session) {
 	s.Lock()
@@ -125,7 +162,9 @@ func (s *Store) End(v *Session) {
 		x.probes--
 	} else {
 		x.readers--
-		s.grace = time.Now().Add(60 * time.Second)
+		if v.confirmed {
+			s.grace = time.Now().Add(60 * time.Second)
+		}
 	}
 }
 func (s *Store) Buffer(v *Session, seconds float64) {

@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -24,20 +25,43 @@ import (
 var activeStreams int32
 var requestSequence uint64
 
-// type contextResponseWriter struct {
-// 	http.ResponseWriter
-// 	ctx context.Context
-// }
+// Count bytes accepted by the HTTP writer. A metadata response, a rejected
+// range and multipart framing must never mark a file as played.
+type playbackWriter struct {
+	http.ResponseWriter
+	threshold, sent int64
+	eligible        bool
+	confirm         func(int64, int64) bool
+	viewed          func()
+}
 
-// func (w *contextResponseWriter) Write(p []byte) (n int, err error) {
-// 	// Check context before each write
-// 	select {
-// 	case <-w.ctx.Done():
-// 		return 0, w.ctx.Err()
-// 	default:
-// 		return w.ResponseWriter.Write(p)
-// 	}
-// }
+func (w *playbackWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *playbackWriter) WriteHeader(code int) {
+	w.eligible = (code == http.StatusOK || code == http.StatusPartialContent) && !strings.HasPrefix(strings.ToLower(w.Header().Get("Content-Type")), "multipart/")
+	w.ResponseWriter.WriteHeader(code)
+}
+func (w *playbackWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if w.eligible && w.confirm != nil {
+		if err != nil || n != len(p) {
+			w.eligible = false
+			return n, err
+		}
+		w.sent += int64(n)
+		if w.sent >= w.threshold {
+			w.finish()
+		}
+	}
+	return n, err
+}
+func (w *playbackWriter) finish() {
+	if w.eligible && w.confirm != nil && w.sent > 0 {
+		if w.confirm(w.sent, w.threshold) {
+			w.viewed()
+		}
+		w.confirm = nil
+	}
+}
 
 func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter) error {
 	// Increment active streams counter
@@ -138,21 +162,18 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 		}
 	}
 
-	// Mark as viewed. An existing entry is left alone: rewriting it with its own
-	// TimeCode changes nothing, but costs a DB write (fsync) on every range request,
-	// i.e. on every seek.
-	viewed := probe
-	for _, v := range sets.ListViewed(t.Hash().HexString()) {
-		if v.FileIndex == fileID {
-			viewed = true
-			break
-		}
-	}
-	if !viewed {
-		sets.SetViewed(&sets.Viewed{
-			Hash:      t.Hash().HexString(),
-			FileIndex: fileID,
-		})
+	if !probe {
+		hash := t.Hash().HexString()
+		w := &playbackWriter{ResponseWriter: resp, threshold: min(file.Length(), 512<<10), confirm: reader.ConfirmDelivery, viewed: func() {
+			for _, v := range sets.ListViewed(hash) {
+				if v.FileIndex == fileID {
+					return
+				}
+			}
+			sets.SetViewed(&sets.Viewed{Hash: hash, FileIndex: fileID})
+		}}
+		resp = w
+		defer w.finish()
 	}
 
 	// Set response headers

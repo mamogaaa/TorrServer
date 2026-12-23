@@ -9,12 +9,14 @@ func (f *File) NewManagedReader() Reader {
 }
 
 type StreamLane struct {
+	ColdHead bool // active video waiting for its first bytes, without data ahead
 	Underfed bool // confirmed playback below its rate with no buffered head
 	Starved  bool // active playback blocked on a missing head piece
 	ID       uint64
 	Pieces   []int // sorted by deadline, unique across lanes
 }
 type streamPlan struct {
+	idleDials                              uint64
 	discovery                              streamDiscovery
 	dialUntil                              time.Time
 	attempts, lastDial, retries            uint64

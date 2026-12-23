@@ -104,3 +104,47 @@ func TestRotateStalledTransportBeforeHandshake(t *testing.T) {
 		t.Fatal("pending dial was not cancelled")
 	}
 }
+
+func TestIdleDialReserve(t *testing.T) {
+	now := time.Now()
+	d := new(streamDialer)
+	d.recharge(now)
+	tr := new(Torrent)
+	tr.stream.dialUntil = now.Add(10 * time.Second)
+	tr.stream.lanes = []StreamLane{{ID: 1, Starved: true}}
+	if d.spend(tr, now) {
+		t.Fatal("ordinary use of cold credit")
+	}
+	tr.stream.lanes[0].ColdHead = true
+	for n := 0; n < 12; n++ {
+		if !d.spend(tr, now) {
+			t.Fatal(n)
+		}
+	}
+	for n := 0; n < 50; n++ {
+		now = now.Add(100 * time.Millisecond)
+		d.recharge(now)
+		if d.spend(tr, now) {
+			t.Fatal("sustained traffic refilled credit")
+		}
+	}
+	now = now.Add(1500 * time.Millisecond)
+	d.recharge(now)
+	if d.saved != 5 || tr.stream.idleDials != 12 {
+		t.Fatal(d.saved, tr.stream.idleDials)
+	}
+	if d.spend(tr, now.Add(time.Hour)) {
+		t.Fatal("expired")
+	}
+	tr.conns = map[*connection]struct{}{}
+	for range 4 {
+		tr.conns[new(connection)] = struct{}{}
+	}
+	if d.spend(tr, now) {
+		t.Fatal("enough peers")
+	}
+	tr.conns = nil
+	if !d.spend(tr, now) || d.saved != 4 {
+		t.Fatal("missing idle grant")
+	}
+}

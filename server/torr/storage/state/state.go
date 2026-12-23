@@ -6,6 +6,7 @@ import (
 
 type CacheState struct {
 	DHTLookups, DHTValues, DHTErrors uint64
+	DialIdleCredits                  uint64
 	DialQueue                        int
 	DialAttempts                     uint64
 	DialRotations                    uint64
