@@ -216,7 +216,10 @@ func (r *Reader) afterRead(n int, err error) {
 		p.event(f, c.pieceLength, fmt.Sprintf("wait %dms", wait.Milliseconds()))
 	}
 	if dt := now.Sub(f.sample).Seconds(); dt >= .5 {
-		instant := float64(f.windowBytes) / dt
+		// Removing blocked time can turn an HTTP burst into an impossible
+		// rate sample. Bound it before both EWMAs, otherwise a single
+		// burst can keep all viewers in deficit for tens of seconds.
+		instant := min(float64(f.windowBytes)/dt, float64(4*f.hint))
 		if f.slow == 0 {
 			f.slow = float64(f.hint)
 			f.fast = f.slow
@@ -282,6 +285,7 @@ func (c *Cache) streamState(s *state.CacheState) {
 		return
 	}
 	s.DialQueue, s.DialAttempts = c.torrent.StreamDials()
+	s.BlockRetries = c.torrent.StreamRetries()
 	pending := c.torrent.StreamPending()
 	s.Pending = pending
 	for i, d := range p.plan {

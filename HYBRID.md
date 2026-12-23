@@ -69,3 +69,28 @@ From server, run
 For a rollback, stop new sessions, wait for readers to exit and replace the
 binary with the previous hybrid image using the same index and volumes.
 Check /echo, /hybrid and a known cached Range before reopening traffic.
+
+## Testing a slow peer and large files
+
+For managed responsive readers the client can ask a second peer for the
+single block holding up a priority 5 read after 250 ms. The peer must have a
+free request slot and the original request must still be outstanding. The
+first valid response cancels the other request. The passive cache snapshot
+reports these extra requests as `BlockRetries`. Other work keeps its normal
+timeout. On timeout, recheck free slots even if the request queue is still
+above the usual refill threshold.
+
+The following integration checks use a disposable hybrid server on HTTP
+port 80 with a fixed TCP peer port. Enable responsive mode and disable DHT,
+PEX and extra trackers on the test server. Neither check requires an
+external swarm. Run with Python 3.9+ with assertions enabled.
+
+- `python3 tools/stream_stall.py QA_HOST 18871` simulates two peers with
+  delayed blocks. Use `--baseline` on older versions to record the original
+  retry delay. The new check also delays a probe and verifies the retry count.
+- `python3 tools/stream_large.py TEMP_DIR --qa QA_HOST --port 18871` hashes a
+  fully populated virtual file larger than 100 GiB, then serves ranges over
+  BitTorrent. A one-second 4K video pattern and audio repeat under distinct
+  timestamps. The test checks decoded frame counts and audio/video digests
+  at the beginning, near the end, in the middle and at the beginning again.
+  It needs FFmpeg with libx264 and curl. Use a fresh cache for each run.

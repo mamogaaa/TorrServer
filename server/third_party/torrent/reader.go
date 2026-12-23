@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/anacrolix/log"
 	"github.com/anacrolix/missinggo/v2"
@@ -165,6 +166,15 @@ func (r *reader) ReadContext(ctx context.Context, b []byte) (n int, err error) {
 func (r *reader) waitAvailable(pos, wanted int64, ctxErr *error, wait bool) (avail int64, err error) {
 	r.t.cl.lock()
 	defer r.t.cl.unlock()
+	var retry *time.Timer
+	// Stop can lose a race with a timer waiting on the same client lock.
+	// Invalidate the callback before releasing the lock on every exit.
+	defer func() {
+		if retry != nil {
+			retry.Stop()
+			retry = nil
+		}
+	}()
 	for {
 		avail = r.available(pos, wanted)
 		if avail != 0 {
@@ -184,6 +194,18 @@ func (r *reader) waitAvailable(pos, wanted int64, ctxErr *error, wait bool) (ava
 		}
 		if !wait || wanted == 0 {
 			return
+		}
+		if retry == nil && r.managed && r.responsive {
+			t := r.t
+			if req, ok := t.offsetRequest(r.torrentOffset(pos)); ok && t.stream.priority[int(req.Index)] == 5 {
+				retry = time.AfterFunc(250*time.Millisecond, func() {
+					t.cl.lock()
+					defer t.cl.unlock()
+					if retry != nil && *ctxErr == nil {
+						t.retryBlocked(req)
+					}
+				})
+			}
 		}
 		r.waitReadable(pos)
 	}

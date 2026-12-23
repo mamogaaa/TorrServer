@@ -523,23 +523,34 @@ func (c *connection) request(r request, mw messageWriter) bool {
 	if oldTimer, ok := c.t.lastRequested[r]; ok {
 		oldTimer.Stop()
 	}
-	c.t.lastRequested[r] = time.AfterFunc(c.t.duplicateRequestTimeout, func() {
-		torrent.Add("duplicate request timeouts", 1)
-
+	var timer *time.Timer
+	timer = time.AfterFunc(c.t.duplicateRequestTimeout, func() {
 		c.t.lastRequestedMu.Lock()
+		// A retry or cancellation can replace the timer after it fired
+		// but before its callback acquired the lock.
+		if c.t.lastRequested[r] != timer {
+			c.t.lastRequestedMu.Unlock()
+			return
+		}
+		torrent.Add("duplicate request timeouts", 1)
 		delete(c.t.lastRequested, r)
 		c.t.lastRequestedMu.Unlock()
 
-		go func() {
-			c.mu().Lock()
-			defer c.mu().Unlock()
-			for cn := range c.t.conns {
-				if cn.PeerHasPiece(pieceIndex(r.Index)) {
-					cn.updateRequests()
+		c.mu().Lock()
+		defer c.mu().Unlock()
+		for cn := range c.t.conns {
+			if cn.PeerHasPiece(pieceIndex(r.Index)) {
+				if c.t.stream.priority != nil {
+					// A wakeup alone won't refill a queue above its low
+					// watermark. Two stalled peers could wait on each other
+					// forever even though both still have a free slot.
+					cn.requestsLowWater = len(cn.requests)
 				}
+				cn.updateRequests()
 			}
-		}()
+		}
 	})
+	c.t.lastRequested[r] = timer
 	c.t.lastRequestedMu.Unlock()
 
 	c.updateExpectingChunks()

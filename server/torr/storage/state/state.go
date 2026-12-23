@@ -7,6 +7,7 @@ import (
 type CacheState struct {
 	DialQueue              int
 	DialAttempts           uint64
+	BlockRetries           uint64
 	Revision, Base         uint64         `json:",omitempty"`
 	Removed                []int          `json:",omitempty"`
 	Pending                map[int]int    `json:",omitempty"`

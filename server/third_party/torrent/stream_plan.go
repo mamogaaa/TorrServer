@@ -13,15 +13,15 @@ type StreamLane struct {
 	Pieces []int // sorted by deadline, unique across lanes
 }
 type streamPlan struct {
-	dialUntil          time.Time
-	attempts, lastDial uint64
-	offsets            map[int]int64
-	owners             map[int]uint64
-	bytes              map[uint64]int64
-	priority           map[int]int
-	lanes              []StreamLane
-	turn               uint64
-	credit             map[uint64]int
+	dialUntil                   time.Time
+	attempts, lastDial, retries uint64
+	offsets                     map[int]int64
+	owners                      map[int]uint64
+	bytes                       map[uint64]int64
+	priority                    map[int]int
+	lanes                       []StreamLane
+	turn                        uint64
+	credit                      map[uint64]int
 }
 
 // SetStreamPlan takes ownership of immutable inputs. Explicit DownloadPieces
@@ -61,9 +61,19 @@ func (t *Torrent) SetStreamPlan(prio map[int]int, lanes []StreamLane, owners map
 			cancel = true
 		}
 	}
-	for i := range prio {
+	urgent := false
+	for i, level := range prio {
+		if level == 5 && old[i] < 5 {
+			urgent = true
+		}
 		if old[i] == 0 {
 			t.updatePiecePriority(i)
+		}
+	}
+	if urgent {
+		for c := range t.conns {
+			c.requestsLowWater = len(c.requests)
+			c.tickleWriter()
 		}
 	}
 	if cancel {
