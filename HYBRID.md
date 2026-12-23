@@ -98,3 +98,6 @@ external swarm. Run with Python 3.9+ with assertions enabled.
   timestamps. The test checks decoded frame counts and audio/video digests
   at the beginning, near the end, in the middle and at the beginning again.
   It needs FFmpeg with libx264 and curl. Use a fresh cache for each run.
+  In a separate cold run, add `--fair` to replace decoding with two
+  simultaneous reads at 21 and 78 GiB. This checks every delivered byte,
+  caps the shared source at 3 MiB/s and verifies a 40–60% share over 30 s.

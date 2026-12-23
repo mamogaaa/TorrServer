@@ -120,7 +120,50 @@ def seed(sock, movie):
         return
 
 
-def exercise(server, port, movie, source, torrent, seconds):
+class LimitedSeed:
+    """Pace a single seed shared by both readers at 3 MiB/s."""
+    def __init__(self, sock):
+        self.target = 0
+        self.sock = sock
+
+    def sendall(self, buf):
+        self.target = max(self.target, time.monotonic() - .01) + len(buf) / (3 << 20)
+        time.sleep(max(0, self.target - time.monotonic()))
+        self.sock.sendall(buf)
+
+    def recv(self, n):
+        return self.sock.recv(n)
+
+
+def check_share(base, digest, movie):
+    offsets = [21 << 30, 78 << 30]
+    counts = [0, 0]
+
+    def consume(i):
+        url = (base + '/stream?index=1&play&intent=playback&bitrate_bps=20000000'
+               + '&sid=viewer%d&link=' % i + digest.hex())
+        requested = 'bytes=%d-%d' % (offsets[i], offsets[i] + (128 << 20) - 1)
+        with http.urlopen(http.Request(url, headers={'Range': requested}), timeout=45) as r:
+            assert r.status == 206
+            while time.monotonic() < start + 30.2:
+                buf = r.read(65536)
+                assert buf and buf == b''.join(movie.spans(offsets[i] + counts[i], len(buf)))
+                counts[i] += len(buf)
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        start = time.monotonic()
+        readers = [pool.submit(consume, i) for i in [0, 1]]
+        print('seconds,a_bytes,b_bytes,share_a')
+        for n in range(1, 31):
+            time.sleep(max(0, start + n - time.monotonic()))
+            a, b = counts
+            print(n, a, b, round(a / max(a + b, 1), 4), sep=',', flush=True)
+        for reader in readers:
+            reader.result()
+        assert a + b > (60 << 20) and .40 <= a / (a + b) <= .60, (a, b)
+
+
+def exercise(server, port, movie, source, torrent, seconds, fair):
     import threading
     base = 'http://' + server
     settings = json.load(http.urlopen(base + '/settings', b'{"action":"get"}', timeout=5))
@@ -140,12 +183,17 @@ def exercise(server, port, movie, source, torrent, seconds):
     # Decode both tracks, check a downscaled frame digest for every second.
     output = ['-map', '0:v:0', '-map', '0:a:0', '-vf', 'scale=320:180',
               '-c:v', 'rawvideo', '-threads:v', '1', '-f', 'hash', '-']
-    reference = subprocess.check_output(['ffmpeg', '-v', 'error', '-stream_loop', str(seconds-1),
-                                         '-i', str(source), '-t', str(seconds)] + output)
+    if not fair:
+        reference = subprocess.check_output(['ffmpeg', '-v', 'error', '-stream_loop', str(seconds-1),
+                                             '-i', str(source), '-t', str(seconds)] + output)
     with socket.create_connection((server, port), timeout=30) as sock:
         sock.sendall(b'\x13BitTorrent protocol' + bytes(8) + digest + os.urandom(20))
         assert read(sock, 68)[28:48] == digest
-        threading.Thread(target=seed, args=(sock,movie), daemon=True).start()
+        source_sock = LimitedSeed(sock) if fair else sock
+        threading.Thread(target=seed, args=(source_sock, movie), daemon=True).start()
+        if fair:
+            check_share(base, digest, movie)
+            return
         for generation, pos in enumerate([0, movie.seconds-seconds-2, movie.seconds//2, 0],1):
             t = time.monotonic()
             args = ['ffmpeg', '-nostdin', '-v', 'error', '-stats_period', '0.2', '-progress', 'pipe:2',
@@ -183,7 +231,11 @@ if __name__ == '__main__':
     parser.add_argument('--qa')
     parser.add_argument('--port', type=int, default=18871)
     parser.add_argument('--seconds', type=int, default=12)
+    parser.add_argument('--fair', action='store_true',
+                        help='test two simultaneous readers sharing one throttled seed instead of decoding')
     args = parser.parse_args()
+    if args.fair and not args.qa:
+        parser.error('--fair requires --qa')
     args.directory.mkdir(exist_ok=True)
     source = args.directory/'gop.mkv'
     torrent = args.directory/'generated.torrent'
@@ -197,4 +249,4 @@ if __name__ == '__main__':
     if not torrent.exists() or source.stat().st_mtime_ns > torrent.stat().st_mtime_ns:
         movie.build(torrent)
     if args.qa:
-        exercise(args.qa, args.port, movie, source, torrent, args.seconds)
+        exercise(args.qa, args.port, movie, source, torrent, args.seconds, args.fair)
