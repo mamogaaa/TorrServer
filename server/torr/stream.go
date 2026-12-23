@@ -22,6 +22,7 @@ import (
 
 // Add atomic counter for concurrent streams
 var activeStreams int32
+var requestSequence uint64
 
 // type contextResponseWriter struct {
 // 	http.ResponseWriter
@@ -40,7 +41,8 @@ var activeStreams int32
 
 func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter) error {
 	// Increment active streams counter
-	streamID := atomic.AddInt32(&activeStreams, 1)
+	streamID := atomic.AddUint64(&requestSequence, 1)
+	atomic.AddInt32(&activeStreams, 1)
 	defer atomic.AddInt32(&activeStreams, -1)
 	// Stream disconnect timeout (same as torrent)
 	streamTimeout := sets.BTsets.TorrentDisconnectTimeout
@@ -97,9 +99,22 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 	}
 	// Ensure reader is always closed
 	defer t.CloseReader(reader)
-	probe := req.URL.Query().Get("intent") == "probe" || req.Method == http.MethodHead
+	kind := req.URL.Query().Get("intent")
+	if kind == "" {
+		kind = req.Header.Get("X-Torr-Intent")
+	}
+	switch kind {
+	case "lookup", "playback", "seek", "audio", "subtitle", "preview", "probe", "background":
+	default:
+		kind = "auto"
+	}
+	if req.Method == http.MethodHead {
+		kind = "probe"
+	}
+	reader.Hints(req, kind)
+	probe := kind != "playback" && kind != "seek" && kind != "auto"
 	defer reader.Classify(probe)()
-	if probe {
+	if kind == "lookup" || kind == "probe" || kind == "preview" {
 		ctx, cancel := context.WithTimeout(req.Context(), 45*time.Second)
 		defer cancel()
 		req = req.WithContext(ctx)
@@ -185,7 +200,7 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 	// }
 	// http.ServeContent(wrappedResp, req, file.Path(), time.Unix(t.Timestamp, 0), reader)
 
-	if probe {
+	if probe || reader.Planned() {
 		http.ServeContent(resp, req, file.Path(), time.Unix(t.Timestamp, 0), reader)
 	} else {
 		http.ServeContent(resp, req, file.Path(), time.Unix(t.Timestamp, 0), newBufferedStreamReader(reader, 1<<20))

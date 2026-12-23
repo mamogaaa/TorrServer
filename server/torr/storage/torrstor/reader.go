@@ -14,6 +14,7 @@ import (
 )
 
 type Reader struct {
+	flow *flow
 	torrent.Reader
 	offset    int64
 	readahead int64
@@ -43,7 +44,16 @@ type Reader struct {
 func newReader(file *torrent.File, cache *Cache) *Reader {
 	r := new(Reader)
 	r.file = file
-	r.Reader = file.NewReader()
+	if cache.blocks != nil && planEnabled {
+		if shadow {
+			r.Reader = file.NewReader()
+		} else {
+			r.Reader = file.NewManagedReader()
+		}
+		r.flow = &flow{id: nextID.Add(1), kind: "probe", fileEnd: file.Offset() + file.Length(), since: time.Now()}
+	} else {
+		r.Reader = file.NewReader()
+	}
 
 	r.SetReadahead(0)
 	r.cache = cache
@@ -83,7 +93,11 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 	if r.file.Torrent() != nil && r.file.Torrent().Info() != nil {
 		r.beginIO()
 		defer r.endIO()
-		if r.cache.blocks != nil && r.Session != nil && !r.probe && time.Now().After(r.nextCheck) {
+		if r.flow != nil && len(p) > 0 {
+			r.beforeRead()
+			defer func() { r.afterRead(n, err) }()
+		}
+		if (r.flow == nil || shadow) && r.cache.blocks != nil && r.Session != nil && !r.probe && time.Now().After(r.nextCheck) {
 			r.nextCheck = time.Now().Add(500 * time.Millisecond)
 			h := r.cache.hash.HexString()
 			ahead := int64(4 * hybrid.MiB)
@@ -142,6 +156,9 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 // and keeps its piece priorities at the old position, e.g. after the player seeks and
 // drops the connection. With a context the read returns ctx.Err() as soon as it is done.
 func (r *Reader) SetContext(ctx context.Context) {
+	if r.flow != nil && r.flow.kind == "preview" {
+		ctx, r.flow.cancel = context.WithCancel(ctx)
+	}
 	r.ctx = ctx
 }
 
@@ -173,6 +190,12 @@ func (r *Reader) Readahead() int64 {
 func (r *Reader) Close() {
 	// file reader close in gotorrent
 	// this struct close in cache
+	if r.flow != nil {
+		r.unplan()
+		if r.flow.cancel != nil {
+			r.flow.cancel()
+		}
+	}
 	r.isClosed = true
 	if len(r.file.Torrent().Files()) > 0 {
 		r.Reader.Close()
@@ -285,6 +308,9 @@ func (r *Reader) Classify(probe bool) func() {
 		return func() {}
 	}
 	r.probe = probe
+	if r.flow != nil && !probe && r.flow.kind == "probe" {
+		r.flow.kind = "auto"
+	}
 	if probe {
 		r.SetReadahead(0)
 	}
@@ -292,3 +318,4 @@ func (r *Reader) Classify(probe bool) func() {
 	r.Session = hybrid.Default.Begin(r.cache.hash.HexString(), probe)
 	return func() { hybrid.Default.End(r.Session) }
 }
+func (r *Reader) Planned() bool { return r.flow != nil && !shadow }

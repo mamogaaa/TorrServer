@@ -7,6 +7,8 @@ import (
 )
 
 type Session struct {
+	near  bool
+	idle  bool
 	hash  string
 	probe bool
 	until time.Time
@@ -136,7 +138,7 @@ func (s *Store) Buffer(v *Session, seconds float64) {
 func (s *Store) mode() (critical, limited bool) {
 	limited = time.Now().Before(s.grace)
 	for v := range s.sessions {
-		if !v.probe {
+		if !v.probe && !v.idle {
 			limited = true
 			if !v.ready || time.Now().Before(v.until) {
 				critical = true
@@ -203,4 +205,40 @@ func (s *Store) Playing(h string) {
 		x.Last = now.Unix()
 		s.dirty = true
 	}
+}
+
+// StreamBudget shares speculative bytes across active torrents. Explicit reads
+// remain possible even when another swarm is stalled.
+func (s *Store) StreamBudget(v *Session, active bool, seconds float64) int64 {
+	s.Lock()
+	defer s.Unlock()
+	if v != nil && s.sessions[v] {
+		v.idle = !active
+		v.near = seconds >= 2
+		if seconds < 3 {
+			v.ready = false
+		} else if seconds >= 7 {
+			v.ready = true
+		}
+	}
+	hashes := map[string]bool{}
+	for a := range s.sessions {
+		if !a.idle && !a.probe {
+			hashes[a.hash] = true
+		}
+	}
+	return min(128*MiB, min(s.hotMax/4, 256*MiB)/int64(max(1, len(hashes))))
+}
+
+// SpareCapacity prevents a well-fed swarm from expanding its distant window
+// while another viewer needs its first seconds. The near window is independent.
+func (s *Store) SpareCapacity() bool {
+	s.Lock()
+	defer s.Unlock()
+	for r := range s.sessions {
+		if !r.probe && !r.idle && !r.near {
+			return false
+		}
+	}
+	return s.scratch < min(512*MiB, s.hotMax/4)
 }

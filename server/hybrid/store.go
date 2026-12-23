@@ -44,11 +44,11 @@ type Item struct {
 	hot, cold, cached int64
 }
 type Store struct {
-	drainCursor string
-	saveMu      sync.Mutex
-	BeforePurge func(string)
-	heartbeat   time.Time
-	reserved    int64
+	drainCursor       string
+	saveMu            sync.Mutex
+	BeforePurge       func(string)
+	heartbeat         time.Time
+	scratch, reserved int64
 
 	sync.Mutex
 	items                                  map[string]*Item

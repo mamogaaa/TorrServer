@@ -21,6 +21,7 @@ import (
 )
 
 type Cache struct {
+	planner streamPlanner
 	storage.TorrentImpl
 	storage   *Storage
 	blocks    []*hybrid.Block
@@ -129,7 +130,13 @@ func (c *Cache) SetTorrent(torr *torrent.Torrent) {
 		return
 	}
 	if c.blocks != nil {
-		c.watchOnce.Do(func() { c.torrent = torr; go c.trimVolatile(torr) })
+		c.watchOnce.Do(func() {
+			c.torrent = torr
+			go c.trimVolatile(torr)
+			if planEnabled {
+				go c.watchStreams(torr)
+			}
+		})
 		return
 	}
 	c.torrent = torr
@@ -168,6 +175,9 @@ func (c *Cache) Close() error {
 		log.TLogln("Close cache for:", c.hash)
 	}
 	c.isClosed.Store(true)
+	for _, b := range c.blocks {
+		b.Retire()
+	}
 
 	c.storage.removeCache(c.hash)
 
@@ -257,6 +267,10 @@ func (c *Cache) GetState() *state.CacheState {
 					piece.Priority = 0
 					fill += b.Size
 				} else if run.Partial || run.Checking {
+					ram, ssd := b.Partial()
+					cState.PartialRAM += ram
+					cState.PartialSSD += ssd
+					piece.Parked = ssd > 0
 					piece.Size = max(0, min(b.Size, b.Size-c.torrent.PieceBytesMissing(i)))
 				} else if piece.Priority == 0 {
 					continue
@@ -267,16 +281,21 @@ func (c *Cache) GetState() *state.CacheState {
 	}
 	readersState := make([]*state.ReaderState, 0)
 
-	for _, r := range c.readersSnapshot() {
-		rng := r.getPiecesRange()
-		pc := r.getReaderPiece()
-		readersState = append(readersState, &state.ReaderState{
-			Start:  rng.Start,
-			End:    rng.End,
-			Reader: pc,
-		})
-	}
+	if planEnabled && c.blocks != nil {
+		c.streamState(cState)
+		readersState = cState.Readers
+	} else {
+		for _, r := range c.readersSnapshot() {
+			rng := r.getPiecesRange()
+			pc := r.getReaderPiece()
+			readersState = append(readersState, &state.ReaderState{
+				Start:  rng.Start,
+				End:    rng.End,
+				Reader: pc,
+			})
+		}
 
+	}
 	cState.Capacity = c.capacity
 	cState.PiecesLength = c.pieceLength
 	cState.PiecesCount = c.pieceCount
@@ -531,13 +550,23 @@ func (c *Cache) trimVolatile(t *torrent.Torrent) {
 					blocks = append(blocks, b)
 				}
 			}
-			if size <= c.capacity {
-				continue
-			}
+			now := time.Now()
 			sort.Slice(blocks, func(i, j int) bool { return blocks[i].Age() < blocks[j].Age() })
 			for _, b := range blocks {
+				idle := 3 * time.Second
+				if size > c.capacity {
+					idle = 250 * time.Millisecond
+				}
+				if b.Park(now.Add(-idle)) {
+					size -= b.Size
+					continue
+				}
 				if size <= c.capacity {
-					break
+					continue
+				}
+				if t.ResetIdlePartial(b.Index, b.DropIdle) {
+					size -= b.Size
+					continue
 				}
 				if b.Forget() {
 					size -= b.Size

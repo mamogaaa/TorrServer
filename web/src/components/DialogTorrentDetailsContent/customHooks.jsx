@@ -7,14 +7,31 @@ export const useUpdateCache = (hash, passive) => {
   useEffect(() => {
     let live = true
     let timer
+    let last
     async function poll() {
       let delay = 1000
       try {
-        const { data } = await axios.post(cacheHost(), { action: passive ? 'peek' : 'get', hash })
+        const { data } = await axios.post(cacheHost(), {
+          action: passive ? 'peek' : 'get',
+          hash,
+          delta: true,
+          since: last?.Revision,
+        })
+        if (data.Base) {
+          if (last?.Revision !== data.Base || data.Hash !== last.Hash) throw new Error('Map expired')
+          data.Pieces = { ...last.Pieces, ...data.Pieces }
+          for (const id of data.Removed || []) delete data.Pieces[id]
+        }
+        if (data.Hybrid) {
+          data.Arriving = {}
+          if (last?.Hybrid && last.Hash === data.Hash)
+            for (const i in data.Pieces) if (data.Pieces[i].Size > (last.Pieces[i]?.Size || 0)) data.Arriving[i] = true
+        }
+        last = data
         if (live) setCache(data)
         delay = passive && !data.Torrent ? 3000 : data.Hybrid ? 600 : 100
       } catch {
-        if (live) setCache({})
+        last = undefined
       }
       if (live) timer = setTimeout(poll, delay)
     }

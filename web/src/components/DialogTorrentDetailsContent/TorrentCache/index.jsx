@@ -181,6 +181,8 @@ export default memo(
   TorrentCache,
   (prev, next) =>
     prev.cache.Hash === next.cache.Hash &&
+    prev.isMini === next.isMini &&
+    (!next.cache.Hybrid || prev.cache === next.cache) &&
     prev.cache.Hybrid === next.cache.Hybrid &&
     prev.cache.PiecesCount === next.cache.PiecesCount &&
     prev.isSnakeDebugMode === next.isSnakeDebugMode &&

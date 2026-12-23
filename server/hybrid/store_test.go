@@ -283,3 +283,36 @@ func TestLegacyPolicies(t *testing.T) {
 		t.Fatal("incorrect migration")
 	}
 }
+
+func TestParkPreservesUnverifiedRanges(t *testing.T) {
+	s, h, d := fixture(t)
+	b := &Block{Store: s, Hash: h, Size: MiB, Digest: sha1.Sum(d)}
+	defer b.Retire()
+	copy(d[4096:], []byte("partial"))
+	if _, e := b.WriteAt(d[4096:8192], 4096); e != nil {
+		t.Fatal(e)
+	}
+	if b.Park(time.Now().Add(-time.Second)) || !b.Park(time.Now().Add(time.Second)) {
+		t.Fatal("idle guard")
+	}
+	if b.Completion().Complete || b.Ram() != 0 || s.Has(h, 0) {
+		t.Fatal("unverified marked complete")
+	}
+	buf := make([]byte, 4096)
+	if n, e := b.ReadAt(buf, 4096); n != 4096 || e != nil || !bytes.Equal(d[4096:8192], buf) {
+		t.Fatal(n, e)
+	}
+	if _, e := b.WriteAt(d[:4096], 0); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := b.ReadAt(buf, 4096); e != nil || !bytes.Equal(d[4096:8192], buf) {
+		t.Fatal("lost dirty data on restore")
+	}
+	if !b.Park(time.Now().Add(time.Second)) {
+		t.Fatal("repark")
+	}
+	b.Retire()
+	if s.scratch != 0 || s.reserved != 0 {
+		t.Fatal("scratch leak")
+	}
+}

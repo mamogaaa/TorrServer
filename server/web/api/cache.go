@@ -11,6 +11,8 @@ import (
 
 // Action: get, peek
 type cacheReqJS struct {
+	Delta bool
+	Since uint64
 	requestI
 	Hash string `json:"hash,omitempty"`
 }
@@ -39,7 +41,7 @@ func cache(c *gin.Context) {
 	switch req.Action {
 	case "peek":
 		if st := torr.PeekCache(req.Hash); st != nil {
-			c.JSON(200, st)
+			c.JSON(200, cacheDelta(req, st))
 		} else {
 			c.JSON(200, struct{}{})
 		}
@@ -62,7 +64,7 @@ func getCache(req cacheReqJS, c *gin.Context) {
 		if st == nil {
 			c.JSON(200, struct{}{})
 		} else {
-			c.JSON(200, st)
+			c.JSON(200, cacheDelta(req, st))
 		}
 	} else {
 		c.Status(http.StatusNotFound)

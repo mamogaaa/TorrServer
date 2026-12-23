@@ -2,6 +2,8 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import styled from 'styled-components'
 
+import FullMap from './FullMap'
+
 const colors = {
   H: '#21c6a0',
   C: '#5397ed',
@@ -63,6 +65,10 @@ const Panel = styled.div`
   .nav button:hover:not(:disabled) {
     background: #8794a625;
   }
+  button[aria-pressed='true'] {
+    background: #d3f3e8;
+    border-color: #26977b;
+  }
   .piece {
     aspect-ratio: 1;
     border-radius: 3px;
@@ -108,7 +114,7 @@ export default function PieceMap({ cache, isMini, isSnakeDebugMode }) {
   const readers = new Set(Readers.map(r => r.Reader).filter(i => i >= 0 && i < count))
   const [selected, select] = useState(null)
   const [hover, preview] = useState(null)
-  const size = isMini ? 144 : 768
+  const size = 144
   const totals = { H: 0, C: 0, B: 0, R: 0, Q: 0, P: 0, V: 0, E: count }
   const queue = []
   const first = { E: 0 }
@@ -160,82 +166,89 @@ export default function PieceMap({ cache, isMini, isSnakeDebugMode }) {
           {reading}
         </button>
       </div>
-      <div className='line nav'>
-        <button
-          type='button'
-          disabled={!start}
-          aria-label={ru ? 'Назад' : 'Previous'}
-          onClick={() => jump(start - size)}
-        >
-          ‹
-        </button>
-        <b>
-          {start + 1}–{end} / {count}
-        </b>
-        <button type='button' disabled={end === count} aria-label={ru ? 'Далее' : 'Next'} onClick={() => jump(end)}>
-          ›
-        </button>
-        <button type='button' disabled={selected === null} onClick={() => jump(null)}>
-          {ru ? 'Авто' : 'Auto'}
-        </button>
-        {count > size && (
-          <input
-            style={{ flex: '1 1 78px', minWidth: 60, accentColor: '#229b85' }}
-            type='range'
-            min={0}
-            max={Math.ceil(count / size) - 1}
-            value={start / size}
-            aria-label={ru ? 'Страница' : 'Page'}
-            onChange={e => jump(+e.target.value * size)}
-          />
-        )}
-      </div>
-      <div
-        className='grid'
-        style={{
-          gridTemplateColumns: `repeat(auto-fill,minmax(${isMini ? 20 : 16}px,1fr))`,
-        }}
-        onMouseLeave={() => preview(null)}
-      >
-        {Array.from({ length: end - start }, (_, j) => {
-          const i = start + j
-          const p = pieces[i]
-          const k = kind(p)
-          const pct = p?.Size ? Math.min(100, (100 * p.Size) / p.Length) : 0
-          return (
+      {!isMini ? (
+        <FullMap cache={cache} ru={ru} colors={colors} kind={kind} describe={describe} focus={focus} jump={jump} />
+      ) : (
+        <>
+          <div className='line nav'>
             <button
               type='button'
-              key={i}
-              className='piece'
-              aria-label={describe(i)}
-              title={describe(i)}
-              onClick={() => jump(i)}
-              onMouseEnter={() => preview(i)}
-              onFocus={() => preview(i)}
-              onBlur={() => preview(null)}
-              style={{
-                background: k === 'Q' && pct ? `linear-gradient(to top,#f59640 ${pct}%,#ffcb68 ${pct}%)` : colors[k],
-                boxShadow: readers.has(i)
-                  ? `0 0 0 2px ${reader}`
-                  : selected === i
-                  ? 'inset 0 0 0 2px #334155'
-                  : undefined,
-              }}
+              disabled={!start}
+              aria-label={ru ? 'Назад' : 'Previous'}
+              onClick={() => jump(start - size)}
             >
-              {p?.Priority || (k === 'V' ? '…' : k === 'P' ? 'Ⅱ' : '')}
+              ‹
             </button>
-          )
-        })}
-      </div>
-      <div className='detail'>
-        <strong>{describe(hover >= start && hover !== null && hover < end ? hover : focus)}</strong>
-        <div style={{ opacity: 0.8, fontSize: 12 }}>
-          {priorities
-            .slice(1)
-            .map((name, i) => `${i + 1} ${name}`)
-            .join(' · ')}
-        </div>
-      </div>
+            <b>
+              {start + 1}–{end} / {count}
+            </b>
+            <button type='button' disabled={end === count} aria-label={ru ? 'Далее' : 'Next'} onClick={() => jump(end)}>
+              ›
+            </button>
+            <button type='button' disabled={selected === null} onClick={() => jump(null)}>
+              {ru ? 'Авто' : 'Auto'}
+            </button>
+            {count > size && (
+              <input
+                style={{ flex: '1 1 78px', minWidth: 60, accentColor: '#229b85' }}
+                type='range'
+                min={0}
+                max={Math.ceil(count / size) - 1}
+                value={start / size}
+                aria-label={ru ? 'Страница' : 'Page'}
+                onChange={e => jump(+e.target.value * size)}
+              />
+            )}
+          </div>
+          <div
+            className='grid'
+            style={{
+              gridTemplateColumns: `repeat(auto-fill,minmax(${isMini ? 20 : 16}px,1fr))`,
+            }}
+            onMouseLeave={() => preview(null)}
+          >
+            {Array.from({ length: end - start }, (_, j) => {
+              const i = start + j
+              const p = pieces[i]
+              const k = kind(p)
+              const pct = p?.Size ? Math.min(100, (100 * p.Size) / p.Length) : 0
+              return (
+                <button
+                  type='button'
+                  key={i}
+                  className='piece'
+                  aria-label={describe(i)}
+                  title={describe(i)}
+                  onClick={() => jump(i)}
+                  onMouseEnter={() => preview(i)}
+                  onFocus={() => preview(i)}
+                  onBlur={() => preview(null)}
+                  style={{
+                    background:
+                      k === 'Q' && pct ? `linear-gradient(to top,#f59640 ${pct}%,#ffcb68 ${pct}%)` : colors[k],
+                    boxShadow: readers.has(i)
+                      ? `0 0 0 2px ${reader}`
+                      : selected === i
+                      ? 'inset 0 0 0 2px #334155'
+                      : undefined,
+                  }}
+                >
+                  {p?.Priority || (k === 'V' ? '…' : k === 'P' ? 'Ⅱ' : '')}
+                </button>
+              )
+            })}
+          </div>
+          <div className='detail'>
+            <strong>{describe(hover >= start && hover !== null && hover < end ? hover : focus)}</strong>
+            <div style={{ opacity: 0.8, fontSize: 12 }}>
+              {priorities
+                .slice(1)
+                .map((name, i) => `${i + 1} ${name}`)
+                .join(' · ')}
+            </div>
+          </div>
+        </>
+      )}
     </Panel>
   )
 }

@@ -1,0 +1,495 @@
+package torrstor
+
+import (
+	"fmt"
+	"math"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/anacrolix/torrent"
+	"server/hybrid"
+	"server/torr/storage/state"
+)
+
+var nextID atomic.Uint64
+var planEnabled = os.Getenv("TS_STREAM_PLAN") != "legacy"
+var shadow = os.Getenv("TS_STREAM_PLAN") == "shadow"
+
+const MiB = hybrid.MiB
+
+type flow struct {
+	id, group, generation                                    uint64
+	sid, kind                                                string
+	pos, fileEnd, sent, high, rate, hint, first, windowBytes int64
+	since, last, sample, startWait                           time.Time
+	fast, slow                                               float64
+	waiting, stale, closed, explicit                         bool
+	session                                                  *hybrid.Session
+	confirmed, repeated, useful, lastBytes                   int64
+	lastSample                                               time.Time
+	fromCache                                                bool
+	cancel                                                   func()
+}
+type streamPlanner struct {
+	sync.Mutex
+	flows        map[*flow]bool
+	generations  map[string]uint64
+	rows         []*state.ReaderState
+	plan         map[int]state.Demand
+	history      []state.Event
+	last         time.Time
+	net          float64
+	useful       int64
+	measured     time.Time
+	jitter       float64
+	recent       [32]int64
+	observations int
+}
+
+func (r *Reader) Hints(req *http.Request, kind string) {
+	f := r.flow
+	if f == nil {
+		return
+	}
+	q := req.URL.Query()
+	for name, key := range map[string]string{"sid": "X-Torr-Sid", "generation": "X-Torr-Generation", "bitrate_bps": "X-Torr-Bitrate-Bps"} {
+		if q.Get(name) == "" {
+			q.Set(name, req.Header.Get(key))
+		}
+	}
+	f.kind = kind
+	if sid := q.Get("sid"); len(sid) > 0 && len(sid) <= 80 {
+		f.sid = sid
+		if g, e := strconv.ParseUint(q.Get("generation"), 10, 53); e == nil {
+			f.generation = g
+			f.explicit = true
+		}
+	}
+	if n, e := strconv.ParseInt(q.Get("bitrate_bps"), 10, 64); e == nil && n >= 64000 && n <= 1000000000 {
+		f.hint = n / 8
+	}
+}
+func (p *streamPlanner) event(f *flow, unit int64, reason string) {
+	if len(p.history) >= 64 {
+		p.history = p.history[1:]
+	}
+	p.history = append(p.history, state.Event{At: time.Now().UnixMilli(), ID: f.id, Piece: int(f.pos / unit), Reason: reason, Offset: f.pos, Sent: f.sent, Repeated: f.repeated})
+}
+func (f *flow) video() bool { return f.kind == "auto" || f.kind == "playback" || f.kind == "seek" }
+func (f *flow) active(now time.Time) bool {
+	return !f.stale && (f.video() || f.kind == "audio") && (f.waiting || now.Sub(f.last) < 2*time.Second)
+}
+func (r *Reader) beforeRead() {
+	c, f := r.cache, r.flow
+	p := &c.planner
+	p.Lock()
+	defer p.Unlock()
+	if f.closed {
+		return
+	}
+	now := time.Now()
+	pos := r.file.Offset() + r.offset
+	fresh := !p.flows[f]
+	seek := !fresh && pos != f.pos
+	changed := fresh || seek || now.Sub(f.last) > 2*time.Second || now.Sub(p.last) >= 180*time.Millisecond
+	if p.flows == nil {
+		p.flows = map[*flow]bool{}
+		p.generations = map[string]uint64{}
+	}
+	if fresh || seek {
+		if pos < 0 || pos >= f.fileEnd {
+			return
+		}
+		f.pos = pos
+		if fresh {
+			f.high = pos
+		}
+		f.confirmed = 0
+		f.fromCache = pos < f.fileEnd && c.blocks[pos/c.pieceLength].Completion().Complete
+		f.session = r.Session
+		f.group = f.id
+		f.sample = now
+		f.windowBytes = 0
+		f.fast = f.slow
+		if f.hint == 0 {
+			f.hint = 4 * MiB
+			if f.kind == "audio" {
+				f.hint = 128 * 1024
+			}
+		}
+		f.rate = f.hint
+		if f.sid != "" && (f.video() || f.kind == "preview") && f.explicit {
+			key := "video:" + f.sid
+			if f.kind == "preview" {
+				key = "preview:" + f.sid
+			}
+			f.stale = f.generation < p.generations[key]
+			if !f.stale {
+				p.generations[key] = f.generation
+			}
+		}
+		for old := range p.flows {
+			if old == f {
+				continue
+			}
+			same := f.sid != "" && old.sid == f.sid
+			if same && f.kind == "preview" && old.kind == "preview" && f.generation > old.generation {
+				old.stale = true
+				if old.cancel != nil {
+					old.cancel()
+				}
+			}
+			if same {
+				f.group = old.group
+			}
+			if same && f.video() && old.video() && !f.stale && old.slow > 0 && old.slow > f.slow {
+				f.slow = old.slow
+				f.fast = old.slow
+			}
+			if !f.video() || !old.video() || f.stale {
+				continue
+			}
+			if same && f.explicit && f.generation > old.generation && !old.stale {
+				old.stale = true
+				p.event(old, c.pieceLength, "superseded")
+			}
+			if !old.waiting && (same || f.sid == "" && old.sid == "") && abs64(old.pos-pos) > c.pieceLength*2 {
+				old.last = time.Time{}
+			}
+		}
+		p.flows[f] = true
+		p.event(f, c.pieceLength, f.kind)
+	}
+	f.startWait = now
+	f.waiting = true
+	f.last = now
+	if changed || f.pos%c.pieceLength == 0 || f.pos < f.fileEnd && p.plan[int(f.pos/c.pieceLength)].Priority == 0 && !c.blocks[f.pos/c.pieceLength].Completion().Complete {
+		c.replan(now)
+	}
+}
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+func (r *Reader) afterRead(n int, err error) {
+	c, f := r.cache, r.flow
+	p := &c.planner
+	p.Lock()
+	defer p.Unlock()
+	if f.closed {
+		return
+	}
+	now := time.Now()
+	old := f.pos
+	f.pos += int64(n)
+	f.waiting = false
+	f.last = now
+	if f.sent == 0 && n > 0 {
+		f.first = now.Sub(f.since).Milliseconds()
+		src := "swarm"
+		if f.fromCache {
+			src = "cache"
+		}
+		p.event(f, c.pieceLength, fmt.Sprintf("first byte %dms %s", f.first, src))
+	}
+	f.sent += int64(n)
+	unique := min(int64(n), max(0, f.pos-f.high))
+	f.windowBytes += unique
+	f.repeated += int64(n) - unique
+	f.high = max(f.high, f.pos)
+	f.confirmed += int64(n)
+	wait := now.Sub(f.startWait)
+	if wait > 20*time.Millisecond {
+		p.recent[p.observations%len(p.recent)] = wait.Milliseconds()
+		p.observations++
+	}
+	if wait > 100*time.Millisecond {
+		f.sample = f.sample.Add(wait)
+		p.event(f, c.pieceLength, fmt.Sprintf("wait %dms", wait.Milliseconds()))
+	}
+	if dt := now.Sub(f.sample).Seconds(); dt >= .5 {
+		instant := float64(f.windowBytes) / dt
+		if f.slow == 0 {
+			f.slow = float64(f.hint)
+			f.fast = f.slow
+		}
+		f.fast += (instant - f.fast) * (1 - math.Exp(-dt/2.5))
+		f.slow += (instant - f.slow) * (1 - math.Exp(-dt/18))
+		f.rate = max(65536, min(f.hint*4, int64(.75*f.slow+.25*f.fast)))
+		f.windowBytes = 0
+		f.sample = now
+	}
+	if old/c.pieceLength != f.pos/c.pieceLength || err != nil || f.sent == int64(n) || f.confirmed >= 512*1024 && f.confirmed-int64(n) < 512*1024 {
+		c.replan(now)
+	}
+}
+func (r *Reader) unplan() {
+	c, f := r.cache, r.flow
+	p := &c.planner
+	p.Lock()
+	defer p.Unlock()
+	f.closed = true
+	if p.flows[f] {
+		delete(p.flows, f)
+		reason := "closed"
+		if r.ctx != nil && r.ctx.Err() != nil {
+			reason = "cancelled"
+		}
+		p.event(f, c.pieceLength, reason)
+		c.replan(time.Now())
+	}
+}
+func (c *Cache) watchStreams(t *torrent.Torrent) {
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-t.Closed():
+			return
+		case now := <-tick.C:
+			p := &c.planner
+			p.Lock()
+			if len(p.flows) > 0 {
+				c.replan(now)
+			}
+			p.Unlock()
+		}
+	}
+}
+func (c *Cache) streamState(s *state.CacheState) {
+	p := &c.planner
+	p.Lock()
+	defer p.Unlock()
+	s.Strategy = "deadline"
+	if shadow {
+		s.Strategy = "shadow"
+	}
+	s.Readers = append([]*state.ReaderState{}, p.rows...)
+	s.Events = append([]state.Event{}, p.history...)
+	s.Plan = map[int]state.Demand{}
+	if c.torrent == nil {
+		return
+	}
+	pending := c.torrent.StreamPending()
+	s.Pending = pending
+	for i, d := range p.plan {
+		d.Pending = pending[i]
+		s.Plan[i] = d
+	}
+}
+
+// Called under planner.Lock. Never hold a storage lock while entering the engine.
+func (c *Cache) replan(now time.Time) {
+	t := c.torrent
+	if t == nil || c.isClosed.Load() {
+		return
+	}
+	p := &c.planner
+	p.last = now
+	if p.measured.IsZero() || now.Sub(p.measured) >= time.Second {
+		stats := t.Stats()
+		useful := stats.BytesReadUsefulData.Int64()
+		if p.measured.IsZero() {
+			p.net = 4 * MiB
+		} else if useful > p.useful || len(p.plan) > 0 {
+			sample := float64(useful-p.useful) / now.Sub(p.measured).Seconds()
+			p.jitter = .8*p.jitter + .2*math.Abs(sample-p.net)
+			p.net = .75*p.net + .25*sample
+		}
+		p.measured = now
+		p.useful = useful
+	}
+	flows := make([]*flow, 0, len(p.flows))
+	counts := map[uint64]int{}
+	var required int64
+	spare := true
+	for f := range p.flows {
+		flows = append(flows, f)
+		if f.active(now) {
+			counts[f.group]++
+			required += f.rate
+			if f.pos >= 0 && f.pos < f.fileEnd && !c.blocks[f.pos/c.pieceLength].Completion().Complete {
+				spare = false
+			}
+		}
+	}
+	sort.Slice(flows, func(i, j int) bool { return flows[i].last.After(flows[j].last) })
+	p.rows = nil
+	d := map[int]state.Demand{}
+	offsets := map[int]int64{}
+	owners := map[uint64]uint64{}
+	unit := c.pieceLength
+	samples := p.recent[:min(p.observations, len(p.recent))]
+	latency := int64(80)
+	if len(samples) > 0 {
+		copySamples := append([]int64(nil), samples...)
+		sort.Slice(copySamples, func(i, j int) bool { return copySamples[i] < copySamples[j] })
+		latency = min(1800, max(latency, copySamples[(len(samples)-1)*95/100]))
+	}
+	deficit := float64(required) > p.net
+	spare = spare && p.net > 1.2*float64(required) && (shadow || hybrid.Default.SpareCapacity())
+	sBytes := t.StreamBytes()
+	pref := hybrid.Default.Policy(c.hash.HexString()).Prefetch
+	for _, f := range flows {
+		if f.pos < 0 || f.pos >= f.fileEnd {
+			if !shadow {
+				hybrid.Default.StreamBudget(f.session, false, 0)
+			}
+			continue
+		}
+		i := int(f.pos / unit)
+		if i >= len(c.blocks) {
+			continue
+		}
+		active := f.active(now)
+		mode := "idle"
+		if active {
+			mode = "active"
+		} else if f.stale {
+			mode = "stale"
+		} else if !f.video() {
+			mode = "technical"
+		}
+		remain := f.fileEnd - f.pos
+		var buffered int64
+		for k := i; k < len(c.blocks) && k < i+128 && buffered < remain; k++ {
+			if !c.blocks[k].Completion().Complete {
+				break
+			}
+			buffered = min(remain, int64(k+1)*unit-f.pos)
+		}
+		seconds := float64(buffered) / float64(f.rate)
+		if buffered == remain {
+			seconds = 60
+		}
+		budget := int64(128 * MiB)
+		if !shadow {
+			budget = hybrid.Default.StreamBudget(f.session, active, seconds)
+		}
+		if f.lastSample.IsZero() {
+			f.lastSample = now
+			f.lastBytes = sBytes[f.id]
+		} else if dt := now.Sub(f.lastSample).Seconds(); dt >= .5 {
+			f.useful = max(0, int64(float64(sBytes[f.id]-f.lastBytes)/dt))
+			f.lastBytes = sBytes[f.id]
+			f.lastSample = now
+		}
+		groups := max(1, len(counts))
+		share := min(budget, c.capacity/2) / int64(groups*max(1, counts[f.group]))
+		window := int64(1)
+		if active && pref {
+			// A fresh HTTP range may just be a header or index. Admit only its head.
+			if f.confirmed >= min(512*1024, unit) {
+				window = min(share, max(2*unit, 3*f.rate))
+				if deficit || !spare {
+					window = min(window, 2*unit-f.pos%unit)
+				}
+				if spare && seconds >= 2 && f.confirmed >= unit {
+					horizon := int64(8)
+					if p.jitter > .25*p.net {
+						horizon = 12
+					}
+					window = min(share, horizon*f.rate)
+				}
+			}
+		}
+		end := min(len(c.blocks), i+96, int((f.pos+min(remain, max(1, window))+unit-1)/unit))
+		if !active && !f.waiting && (f.stale || f.video() || now.Sub(f.last) > 250*time.Millisecond) {
+			end = i
+		}
+		row := &state.ReaderState{Useful: f.useful, Repeated: f.repeated, Deficit: deficit && active, Start: i, Reader: i, End: end, ID: f.id, Group: f.group, Generation: f.generation, Intent: f.kind, Mode: mode, Offset: f.pos, Rate: f.rate, Sent: f.sent, FirstMS: f.first, BufferMS: buffered * 1000 / f.rate, Window: max(0, min(f.fileEnd, int64(end)*unit)-f.pos)}
+		if f.waiting {
+			row.WaitMS = max(0, now.Sub(f.startWait).Milliseconds())
+		}
+		p.rows = append(p.rows, row)
+		owners[f.id] = f.group
+		var bytesDue int64
+		for k := i; k < end; k++ {
+			if c.blocks[k].Completion().Complete {
+				continue
+			}
+			missing := t.PieceBytesMissing(k)
+			bytesDue += max(0, missing)
+			need := max(0, int64(k)*unit-f.pos) * 1000 / f.rate
+			eta := int64(float64(bytesDue)*float64(groups)*1000/max(128*1024, p.net)) + latency
+			slack := need - eta - 350
+			priority := 2
+			switch {
+			case f.kind == "lookup" && f.waiting:
+				priority = 5
+			case !active:
+				priority = 1
+			case k == i || slack <= 0 && k == i+1:
+				priority = 5
+			case slack < 2000 && need < 4000:
+				priority = 4
+			case need < 6500:
+				priority = 3
+			}
+			old, ok := d[k]
+			if !ok || priority > old.Priority || priority == old.Priority && (need < old.NeedMS || need == old.NeedMS && f.id > old.Owner) {
+				offsets[k] = max(0, f.pos-int64(k)*unit)
+				d[k] = state.Demand{Owner: f.id, NeedMS: need, ReadyMS: eta, SlackMS: slack, Priority: priority}
+			}
+		}
+	}
+	if len(p.generations) > 1024 {
+		for k := range p.generations {
+			keep := false
+			for f := range p.flows {
+				if "video:"+f.sid == k || "preview:"+f.sid == k {
+					keep = true
+					break
+				}
+			}
+			if !keep {
+				delete(p.generations, k)
+			}
+		}
+	}
+	p.plan = d
+	if shadow {
+		return
+	}
+	prios := make(map[int]int, len(d))
+	groups := map[uint64][]int{}
+	for k, v := range d {
+		prios[k] = v.Priority
+		if v.Priority > 1 {
+			owner := owners[v.Owner]
+			groups[owner] = append(groups[owner], k)
+		}
+	}
+	lanes := make([]torrent.StreamLane, 0, len(groups))
+	for id, indices := range groups {
+		sort.Slice(indices, func(a, b int) bool {
+			x, y := d[indices[a]], d[indices[b]]
+			if x.Priority != y.Priority {
+				return x.Priority > y.Priority
+			}
+			if x.NeedMS == 0 || y.NeedMS == 0 || deficit {
+				if x.NeedMS != y.NeedMS {
+					return x.NeedMS < y.NeedMS
+				}
+			}
+			if x.SlackMS != y.SlackMS {
+				return x.SlackMS < y.SlackMS
+			}
+			return indices[a] < indices[b]
+		})
+		lanes = append(lanes, torrent.StreamLane{ID: id, Pieces: indices})
+	}
+	sort.Slice(lanes, func(i, j int) bool { return lanes[i].ID < lanes[j].ID })
+	byPiece := map[int]uint64{}
+	for k, v := range d {
+		byPiece[k] = v.Owner
+	}
+	t.SetStreamPlan(prios, lanes, byPiece, offsets)
+}

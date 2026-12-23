@@ -2,6 +2,7 @@ package hybrid
 
 import (
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,8 @@ type Block struct {
 	Size     int64
 	Digest   metainfo.Hash
 	data     []byte
+	temp     *os.File
+	retired  bool
 	verified bool
 	saving   bool
 	access   atomic.Int64
@@ -31,6 +34,10 @@ func (p *Block) WriteAt(b []byte, off int64) (int, error) {
 	if off < 0 || off+int64(len(b)) > p.Size {
 		return 0, io.ErrShortWrite
 	}
+	p.access.Store(time.Now().UnixNano())
+	if err := p.restore(); err != nil {
+		return 0, err
+	}
 	if p.data == nil || p.verified {
 		p.data = make([]byte, p.Size)
 		p.verified = false
@@ -40,6 +47,10 @@ func (p *Block) WriteAt(b []byte, off int64) (int, error) {
 func (p *Block) ReadAt(b []byte, off int64) (int, error) {
 	p.access.Store(time.Now().UnixNano())
 	p.RLock()
+	if p.temp != nil {
+		defer p.RUnlock()
+		return p.temp.ReadAt(b, off)
+	}
 	if p.data != nil {
 		defer p.RUnlock()
 		return section(b, p.data, off)
@@ -65,11 +76,12 @@ func section(b, d []byte, off int64) (int, error) {
 func (p *Block) Completion() storage.Completion {
 	p.RLock()
 	defer p.RUnlock()
-	return storage.Completion{Ok: true, Complete: p.verified || p.data == nil && p.Store.Has(p.Hash, p.Index)}
+	return storage.Completion{Ok: true, Complete: p.verified || p.data == nil && p.temp == nil && p.Store.Has(p.Hash, p.Index)}
 }
 func (p *Block) MarkNotComplete() error {
 	p.Lock()
 	defer p.Unlock()
+	p.discardTemp()
 	p.data = nil
 	p.verified = false
 	p.Store.Invalidate(p.Hash, p.Index)
@@ -77,6 +89,12 @@ func (p *Block) MarkNotComplete() error {
 }
 func (p *Block) MarkComplete() error {
 	p.Lock()
+	if p.temp != nil {
+		p.verified = true
+		p.Unlock()
+		go p.Spill()
+		return nil
+	}
 	if p.data == nil || p.verified {
 		p.Unlock()
 		return nil
@@ -93,6 +111,10 @@ func (p *Block) MarkComplete() error {
 func (p *Block) Spill() {
 	p.Lock()
 	if !p.verified || p.saving {
+		p.Unlock()
+		return
+	}
+	if p.restore() != nil || p.data == nil {
 		p.Unlock()
 		return
 	}

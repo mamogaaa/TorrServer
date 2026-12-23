@@ -107,7 +107,7 @@ func (t *Torrent) Preload(index int, size int64) {
 	}(logStopChan)
 
 	if ffprobe.Exists() {
-		link := settings.LoopbackBaseURL() + "/play/" + torrent.InfoHash().HexString() + "/" + strconv.Itoa(index)
+		link := settings.LoopbackBaseURL() + "/play/" + torrent.InfoHash().HexString() + "/" + strconv.Itoa(index) + "?intent=probe"
 		if data, err := ffprobe.ProbeUrl(link); err == nil {
 			t.BitRate = data.Format.BitRate
 			t.DurationSeconds = data.Format.DurationSeconds
@@ -130,12 +130,12 @@ func (t *Torrent) Preload(index int, size int64) {
 		startend = 8 << 20
 	}
 
-	readerStart := file.NewReader()
+	readerStart := t.NewReader(file)
 	if readerStart == nil {
 		log.TLogln("End preload: null reader")
 		return
 	}
-	defer readerStart.Close()
+	defer t.CloseReader(readerStart)
 
 	readerStart.SetResponsive()
 	readerStart.SetReadahead(0)
@@ -171,13 +171,13 @@ func (t *Torrent) Preload(index int, size int64) {
 				return
 			}
 
-			readerEnd := file.NewReader()
+			readerEnd := t.NewReader(file)
 			if readerEnd == nil {
 				log.TLogln("Err preload: null reader")
 				preloadErr = fmt.Errorf("null reader for end range")
 				return
 			}
-			defer readerEnd.Close() // Ensure reader is always closed
+			defer t.CloseReader(readerEnd) // Ensure reader is always closed
 
 			readerEnd.SetResponsive()
 			readerEnd.SetReadahead(0)
