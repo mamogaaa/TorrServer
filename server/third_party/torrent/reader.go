@@ -202,7 +202,9 @@ func (r *reader) waitAvailable(pos, wanted int64, ctxErr *error, wait bool) (ava
 					t.cl.lock()
 					defer t.cl.unlock()
 					if retry != nil && *ctxErr == nil {
-						t.retryBlocked(req)
+						if next := t.retryBlocked(req); next > 0 {
+							retry.Reset(next)
+						}
 					}
 				})
 			}

@@ -212,3 +212,33 @@ the host guard, run `python3 tools/stream_delivery.py --qa QA_HOST`.
 It uses a private fixture, verifies a probe and a read through a short
 last piece, disconnects the only source, and checks reuse, viewed status
 and Auto through the HTTP API. The peer port defaults to 18871.
+
+### Cold first requests and late sources (hybrid.31)
+
+A managed responsive reader can start waiting before any peer has
+unchoked us. If its first attempt to rescue a missing block finds no
+outstanding request, it checks again after 250 ms. A new request gets
+its own 250 ms grace period. For an overdue request with no eligible
+alternate source the reader checks again after 100 ms. These checks do
+not send data. Only an unchoked peer with the piece and a free request
+slot can get the duplicate. Send interest first when the piece became
+available after all its other blocks were assigned.
+
+Only the exact priority-5 block holding up the read is eligible. A
+second outstanding copy, demotion, received data, cancellation or
+completion stops the rescue. The ordinary duplicate timeout still
+applies to probes and distant pieces. BlockRetries counts actual
+accelerated requests.
+
+To reproduce, use the generated private fixture on an isolated QA
+instance with discovery disabled, a paused background queue and an empty
+fixture cache. Run the following in the repository root:
+
+    python3 tools/stream_late_peer.py movie20 --qa QA_HOST
+
+Add --baseline for hybrid.30. The harness delays piece availability on
+both peers independently. The first source withholds a single 16 KiB
+block. The second advertises the same piece after a controlled delay.
+Each of four seeks must recover the exact byte range with one accelerated
+request. The final probe must wait for the ordinary duplicate timeout.
+Evict the private fixture between runs.
