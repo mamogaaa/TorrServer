@@ -63,6 +63,7 @@ type connection struct {
 	lastMessageReceived     time.Time
 	completedHandshake      time.Time
 	lastUsefulChunkReceived time.Time
+	pipe                    streamPipe
 	lastChunkSent           time.Time
 
 	// Stuff controlled by the local peer.
@@ -376,6 +377,9 @@ func (cn *connection) requestedMetadataPiece(index int) bool {
 // The actual value to use as the maximum outbound requests.
 func (cn *connection) nominalMaxRequests() (ret int) {
 	if cn.t.requestStrategy == 3 {
+		if len(cn.t.stream.lanes) > 0 {
+			return cn.pipe.limit(time.Now(), len(cn.t.conns), cn.PeerMaxRequests, cn.t.duplicateRequestTimeout)
+		}
 		expectingTime := int64(cn.totalExpectingTime())
 		if expectingTime == 0 {
 			expectingTime = math.MaxInt64
@@ -508,6 +512,9 @@ func (c *connection) request(r request, mw messageWriter) bool {
 	}
 	if c.requests == nil {
 		c.requests = make(map[request]struct{})
+	}
+	if len(c.t.stream.lanes) > 0 && c.t.stream.priority[int(r.Index)] > 1 {
+		c.pipe.begin(time.Now())
 	}
 	c.requests[r] = struct{}{}
 	if c.validReceiveChunks == nil {
@@ -1373,7 +1380,8 @@ func (c *connection) receiveChunk(msg *pp.Message) error {
 	}
 
 	// Request has been satisfied.
-	if c.deleteRequest(req) {
+	requested := c.deleteRequest(req)
+	if requested {
 		if c.expectingChunks() {
 			c.chunksReceivedWhileExpecting++
 		}
@@ -1396,6 +1404,9 @@ func (c *connection) receiveChunk(msg *pp.Message) error {
 	c.allStats(add(1, func(cs *ConnStats) *Count { return &cs.ChunksReadUseful }))
 	c.allStats(add(int64(len(msg.Piece)), func(cs *ConnStats) *Count { return &cs.BytesReadUsefulData }))
 	c.lastUsefulChunkReceived = time.Now()
+	if requested && t.stream.priority[int(req.Index)] > 1 {
+		c.pipe.delivered(c.lastUsefulChunkReceived)
+	}
 	// if t.fastestConn != c {
 	// log.Printf("setting fastest connection %p", c)
 	// }
@@ -1565,6 +1576,9 @@ func (c *connection) deleteRequest(r request) bool {
 		return false
 	}
 	delete(c.requests, r)
+	if len(c.requests) == 0 && !c.pipe.started.IsZero() {
+		c.pipe.stop(time.Now())
+	}
 	c.updateExpectingChunks()
 
 	c.t.lastRequestedMu.Lock()
