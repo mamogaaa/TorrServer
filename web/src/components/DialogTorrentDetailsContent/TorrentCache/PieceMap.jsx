@@ -146,6 +146,25 @@ export default function PieceMap({ cache, isMini, isSnakeDebugMode }) {
   }
   return (
     <Panel data-testid='piece-map'>
+      <div className='line nav'>
+        <b>
+          {ru ? 'Готово' : 'Complete'} ·{' '}
+          {Object.values(pieces)
+            .filter(p => p.Completed)
+            .length.toLocaleString()}{' '}
+          / {count.toLocaleString()}
+        </b>
+        {!!cache.BackgroundPieces?.length && (
+          <>
+            <span>{ru ? 'Фон' : 'Background'}</span>
+            {cache.BackgroundPieces.filter(i => i >= 0 && i < count && !pieces[i]?.Completed).map(i => (
+              <button type='button' key={i} onClick={() => jump(i)}>
+                {`#${i + 1}`}
+              </button>
+            ))}
+          </>
+        )}
+      </div>
       <div className='line'>
         {Object.keys(labels)
           .filter(k => totals[k] || ['H', 'C', 'B', 'Q'].includes(k))
@@ -190,7 +209,11 @@ export default function PieceMap({ cache, isMini, isSnakeDebugMode }) {
             </button>
             {count > size && (
               <input
-                style={{ flex: '1 1 78px', minWidth: 60, accentColor: '#229b85' }}
+                style={{
+                  flex: '1 1 78px',
+                  minWidth: 60,
+                  accentColor: '#229b85',
+                }}
                 type='range'
                 min={0}
                 max={Math.ceil(count / size) - 1}

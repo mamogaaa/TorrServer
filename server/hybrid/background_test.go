@@ -112,7 +112,7 @@ func TestReaderStopsAll(t *testing.T) {
 	}
 	var running atomic.Int32
 	begin := func(h string) bool {
-		return s.StartBackground(h, func() bool { running.Add(1); return true }, func() { running.Add(-1) })
+		return s.StartBackground(h, 0, s.Snapshot().BackgroundSettings, func() bool { running.Add(1); return true }, func() { running.Add(-1) })
 	}
 	for i := 1; i <= 4; i++ {
 		h := fmt.Sprintf("%040x", i)
@@ -124,12 +124,12 @@ func TestReaderStopsAll(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if !begin(h) {
-			t.Fatal("not admitted")
+		if begin(h) != (i <= 3) {
+			t.Fatal("admission cap")
 		}
 	}
 	z := s.Snapshot()
-	if running.Load() != 4 {
+	if running.Load() != 3 {
 		t.Fatal("jobs", running.Load())
 	}
 	for i, h := range z.Queue() {
@@ -137,7 +137,7 @@ func TestReaderStopsAll(t *testing.T) {
 			t.Fatal(z)
 		}
 	}
-	if backgroundPriority(70000) != -65535 {
+	if backgroundPriority(70000, 3) != -65535 {
 		t.Fatal("rank overflow")
 	}
 	h := z.Queue()[0]
@@ -155,14 +155,14 @@ func TestReaderStopsAll(t *testing.T) {
 	if !begin(h) {
 		t.Fatal("did not resume")
 	}
-	s.StopBackground(h)
+	s.StopBackground(h, 0)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 500; i++ {
 			begin(h)
-			s.StopBackground(h)
+			s.StopBackground(h, 0)
 		}
 	}()
 	for i := 0; i < 500; i++ {
@@ -188,5 +188,72 @@ func TestIdleOrProbeReaderBlocks(t *testing.T) {
 		if len(s.Snapshot().Queue()) != 1 {
 			t.Fatal("queue did not resume")
 		}
+	}
+}
+
+func TestPieceLimitsAndPersistence(t *testing.T) {
+	t.Setenv("TS_BACKGROUND_MIB", "")
+	s, h, _ := fixture(t)
+	if e := s.drain(); e != nil {
+		t.Fatal(e)
+	}
+	s.End(s.Begin(h, false))
+	o := s.Snapshot().BackgroundSettings
+	if !o.Enabled || o.Pieces != 4 || o.Torrents != 3 || o.MiBPerSecond != 0 {
+		t.Fatal(o)
+	}
+	n := 0
+	start := func(i int) bool { return s.StartBackground(h, i, o, func() bool { n++; return true }, func() { n-- }) }
+	for i := 0; i < 5; i++ {
+		if start(i) != (i < 4) {
+			t.Fatal(i)
+		}
+	}
+	if start(1) || len(s.Snapshot().Items[h].BackgroundPieces) != 4 {
+		t.Fatal("duplicate")
+	}
+	closeReader := s.HoldBackground()
+	if n != 0 || start(1) {
+		t.Fatal("incomplete preemption")
+	}
+	closeReader()
+	if !start(1) {
+		t.Fatal("not resumed")
+	}
+	old := o
+	o.Pieces = 2
+	o.Torrents = 1
+	o.MiBPerSecond = 15
+	o.StallSeconds = 10
+	if e := s.ConfigureBackground(o); e != nil || n != 0 {
+		t.Fatal(n, e)
+	}
+	if s.StartBackground(h, 0, old, func() bool { return true }, func() {}) {
+		t.Fatal("accepted old settings")
+	}
+	if !start(0) || !start(2) || start(3) {
+		t.Fatal(n)
+	}
+	for _, change := range []func(*BackgroundOptions){
+		func(x *BackgroundOptions) { x.Pieces = 17 }, func(x *BackgroundOptions) { x.Pieces = 0 }, func(x *BackgroundOptions) { x.Torrents = 4 }, func(x *BackgroundOptions) { x.DelaySeconds = 601 }, func(x *BackgroundOptions) { x.MiBPerSecond = -1 }, func(x *BackgroundOptions) { x.StallSeconds = 1 },
+	} {
+		bad := o
+		change(&bad)
+		if s.ConfigureBackground(bad) == nil || n != 2 {
+			t.Fatal(bad)
+		}
+	}
+	again, e := Open(s.hot, s.cold, 8*MiB, 16*MiB)
+	if e != nil || again.Snapshot().BackgroundSettings != o {
+		t.Fatal("not saved", e)
+	}
+	o.Enabled = false
+	if e = s.ConfigureBackground(o); e != nil || start(4) || n != 0 {
+		t.Fatal("not disabled", e)
+	}
+	o.Enabled = true
+	o.DelaySeconds = 30
+	if e = s.ConfigureBackground(o); e != nil || start(4) || s.Snapshot().BackgroundWait < 1 {
+		t.Fatal("missing delay", e)
 	}
 }

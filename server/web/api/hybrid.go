@@ -17,13 +17,25 @@ func hybridUpdate(c *gin.Context) {
 		Hash   string
 		Action string
 		hybrid.Policy
+		BackgroundSettings *hybrid.BackgroundOptions
 	}
-	if c.ShouldBindJSON(&r) != nil || !hybrid.Valid(r.Hash) {
+	if c.ShouldBindJSON(&r) != nil || (r.Action != "background" && !hybrid.Valid(r.Hash)) {
 		c.AbortWithStatus(400)
 		return
 	}
 	var e error
 	switch r.Action {
+	case "background":
+		if r.Hash != "" || r.BackgroundSettings == nil {
+			c.AbortWithStatus(400)
+			return
+		}
+		if err := hybrid.Default.ConfigureBackground(*r.BackgroundSettings); err != nil {
+			c.JSON(409, gin.H{"error": err.Error()})
+			return
+		}
+		hybridState(c)
+		return
 	case "playing":
 		hybrid.Default.Playing(r.Hash)
 		c.Status(204)

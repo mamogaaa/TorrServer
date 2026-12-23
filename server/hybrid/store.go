@@ -31,9 +31,9 @@ type Policy struct {
 func defaultPolicy() Policy { return Policy{Prefetch: true, Background: true} }
 
 type Item struct {
-	playingUntil     time.Time
-	backgroundActive bool
-	epoch            uint64
+	playingUntil time.Time
+
+	epoch uint64
 	Policy
 	Explicit    bool
 	Started     bool
@@ -85,6 +85,9 @@ func Open(hot, cold string, hotMax, coldMax int64) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{hostGuard: os.Getenv("TS_HOST_GUARD") == "1", warming: map[string]bool{}, hot: hot, cold: cold, hotMax: hotMax, coldMax: coldMax, items: map[string]*Item{}, sessions: map[*Session]bool{}, lanes: make(chan struct{}, 4), memory: map[string][]byte{}, changed: make(chan struct{}, 1)}
+	if err := s.loadBackground(); err != nil {
+		return nil, err
+	}
 	b, err := os.ReadFile(filepath.Join(hot, "index.json"))
 	if err == nil {
 		if err = json.Unmarshal(b, &s.items); err != nil {

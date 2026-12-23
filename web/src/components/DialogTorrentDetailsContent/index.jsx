@@ -9,7 +9,7 @@ import { GETTING_INFO, IN_DB } from 'torrentStates'
 import CircularProgress from '@material-ui/core/CircularProgress'
 import { useTranslation } from 'react-i18next'
 
-import Hybrid from './Hybrid'
+import Hybrid, { useHybrid } from './Hybrid'
 import { useUpdateCache, useGetSettings } from './customHooks'
 import DialogHeader from './DialogHeader'
 import TorrentCache from './TorrentCache'
@@ -63,7 +63,14 @@ export default function DialogTorrentDetailsContent({ closeDialog, torrent, pass
     file_stats: torrentFileList,
   } = torrent
 
-  const cache = useUpdateCache(hash, passive)
+  const data = useUpdateCache(hash, passive)
+  const hybrid = useHybrid(hash)
+  const cache = data.Hybrid
+    ? {
+        ...data,
+        BackgroundPieces: hybrid.stats?.Items?.[hash]?.BackgroundPieces,
+      }
+    : data
   const settings = useGetSettings()
 
   const { Capacity, PiecesCount, PiecesLength, Filled } = cache
@@ -157,7 +164,7 @@ export default function DialogTorrentDetailsContent({ closeDialog, torrent, pass
           <Loader />
         ) : isDetailedCacheView && PiecesCount ? (
           <DetailedView
-            downloadSpeed={downloadSpeed}
+            downloadSpeed={cache.Torrent ? cache.Torrent.download_speed || 0 : downloadSpeed}
             uploadSpeed={uploadSpeed}
             torrent={torrent}
             torrentSize={torrentSize}
@@ -189,7 +196,7 @@ export default function DialogTorrentDetailsContent({ closeDialog, torrent, pass
                 )}
 
                 <WidgetWrapper>
-                  <DownlodSpeedWidget data={downloadSpeed} />
+                  <DownlodSpeedWidget data={cache.Torrent ? cache.Torrent.download_speed || 0 : downloadSpeed} />
                   <UploadSpeedWidget data={uploadSpeed} />
                   <PeersWidget data={torrent} />
                   <SizeWidget data={torrentSize} />
@@ -199,7 +206,7 @@ export default function DialogTorrentDetailsContent({ closeDialog, torrent, pass
 
                 <Divider />
 
-                <Hybrid hash={hash} />
+                <Hybrid hash={hash} hybrid={hybrid} />
                 <TorrentFunctions
                   hash={hash}
                   viewedFileList={viewedFileList}

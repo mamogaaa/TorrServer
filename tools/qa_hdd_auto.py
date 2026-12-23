@@ -60,7 +60,7 @@ class Source:
         return s
 
 if __name__=='__main__':
-    assert http.urlopen(base+'/echo',timeout=4).read()==b'MatriX.152-hybrid.36'
+    assert http.urlopen(base+'/echo',timeout=4).read()==b'MatriX.152-hybrid.37'
     cfg=get('/settings',action='get')
     assert cfg['DisableDHT'] and cfg['DisablePEX'] and not cfg['RetrackersMode'] and cfg['PeersListenPort']==18871
     assert not get()['Foreground']
@@ -69,17 +69,38 @@ if __name__=='__main__':
     time.sleep(.5)
     for j in jobs:get(Action='set',Hash=j.h,Background=True,Pin=True,Prefetch=True)
     def active(z):return sum(z['Items'][j.h]['BackgroundActive'] for j in jobs)
-    print('waiting for QA lease')
-    z=wait(lambda z:z['HDDPermit'] and active(z)>=3,45)
-    print('initial slots',active(z))
-    z=wait(lambda z:active(z)==4 and all(j.requests for j in jobs))
-    print('after slow window',active(z),'requests',[j.requests for j in jobs])
+    def count(z):
+        return sorted(len(z['Items'][j.h].get('BackgroundPieces') or []) for j in jobs)
+    defaults=get()['BackgroundSettings']
+    assert defaults==dict(Enabled=True,Torrents=3,Pieces=4,DelaySeconds=0,StallSeconds=60,MiBPerSecond=0)
+    def config(**kw):
+        cfg={**defaults,**kw}
+        assert get(Action='background',BackgroundSettings=cfg)['BackgroundSettings']==cfg
+    for kw in [dict(Pieces=17),dict(Torrents=4),dict(Pieces=0),dict(MiBPerSecond=-1)]:
+        try:config(**kw)
+        except http.HTTPError as e:assert e.code==409
+        else:raise AssertionError
+    print('waiting for QA lease',flush=True)
+    z=wait(lambda z:z['HDDPermit'] and count(z)==[0,4,4,4],55)
+    for i in range(12):
+        time.sleep(.5)
+        assert count(get())==[0,4,4,4]
+    print('no fourth slot',count(z))
+    config(Torrents=2,Pieces=2)
+    print('settings 2x2',count(wait(lambda z:count(z)==[0,0,2,2])))
+    config(Enabled=False)
+    assert not active(get())
+    config()
+    z=wait(lambda z:count(z)==[0,4,4,4] and sum(bool(j.pending) for j in jobs)==3)
+    print('default restored',count(z))
+    time.sleep(.3)
+    cancels=[j.cancels for j in jobs]
     before=[j.requests for j in jobs]
     player=r.hold('playback')
     probe=p.hold('probe')
     wait(lambda z:z['Items'][r.h]['Readers']==1 and z['Items'][p.h]['Probes']==1 and not active(z))
     time.sleep(1)
-    assert all(j.cancels for j in jobs)
+    assert sum(j.cancels>c for j,c in zip(jobs,cancels))==3
     assert before==[j.requests for j in jobs]
     print('cancelled',[j.cancels for j in jobs])
     player.close()
@@ -88,9 +109,15 @@ if __name__=='__main__':
     assert before==[j.requests for j in jobs] and not active(get())
     probe.close()
     wait(lambda z:not z['Foreground'] and active(z)>=3)
+    start=time.monotonic()
     for j in jobs:
         j.send=True
         j.flush()
     z=wait(lambda z:sum(z['Items'][j.h]['Cold']>0 for j in jobs)>=3)
     assert all(not z['Items'][j.h]['Hot'] for j in jobs)
     print('PASS cold-only resumed', [z['Items'][j.h]['Cold'] for j in jobs])
+
+    z=wait(lambda z:all(z['Items'][j.h]['Cold']==16*U for j in jobs),28)
+    elapsed=time.monotonic()-start
+    assert elapsed<28 and all(z['Items'][j.h]['Hot']==0 for j in jobs)
+    print('PASS 64 MiB verified on HDD', round(elapsed,2), 'seconds', round(64/elapsed,2),'MiB/s')

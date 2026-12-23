@@ -16,6 +16,7 @@ type Session struct {
 	ready     bool
 }
 type View struct {
+	BackgroundPieces   []int
 	BackgroundPriority int
 	BackgroundActive   bool
 	Policy
@@ -24,6 +25,8 @@ type View struct {
 	Readers, Probes                int
 }
 type Stats struct {
+	BackgroundSettings BackgroundOptions
+	BackgroundWait     int
 	PressureStats
 	DefaultPolicy                                                      Policy
 	HDDPermit                                                          bool
@@ -42,6 +45,8 @@ func (s *Store) Snapshot() Stats {
 	defer s.Unlock()
 	z := Stats{Enabled: true, DefaultPolicy: defaultPolicy(), Online: s.online && time.Since(s.heartbeat) < 10*time.Second, HotMax: s.hotMax, ColdMax: s.coldMax, Hits: s.hits, Misses: s.misses, Writes: s.writes, Reads: s.reads, Evictions: s.evictions, Items: map[string]View{}}
 	z.PressureStats = s.pressure
+	z.BackgroundSettings = s.bg.options
+	z.BackgroundWait = s.bg.delay()
 
 	z.HDDPermit = s.hddPermit && z.Online
 	z.HostGuard = s.hostGuard
@@ -51,7 +56,7 @@ func (s *Store) Snapshot() Stats {
 		a, b, c := x.usage()
 		z.Hot += a
 		z.Cold += b
-		z.Items[h] = View{Policy: x.Policy, Started: x.Started, Total: x.Total, Hot: a, Cold: b, Cached: c, Last: x.Last, Readers: x.readers, Probes: x.probes, BackgroundActive: x.backgroundActive}
+		z.Items[h] = View{Policy: x.Policy, Started: x.Started, Total: x.Total, Hot: a, Cold: b, Cached: c, Last: x.Last, Readers: x.readers, Probes: x.probes, BackgroundActive: len(s.bg.active[h]) > 0, BackgroundPieces: s.bg.pieces(h)}
 		if time.Now().Before(x.playingUntil) {
 			z.Foreground = true
 		}
@@ -59,7 +64,7 @@ func (s *Store) Snapshot() Stats {
 	z.Foreground = z.Foreground || s.bg.readers > 0 || len(s.sessions) > 0
 	for i, h := range z.ranked() {
 		v := z.Items[h]
-		v.BackgroundPriority = backgroundPriority(i)
+		v.BackgroundPriority = backgroundPriority(i, s.bg.options.Torrents)
 		z.Items[h] = v
 	}
 	return z
@@ -172,6 +177,9 @@ func (s *Store) End(v *Session) {
 		return
 	}
 	delete(s.sessions, v)
+	if len(s.sessions) == 0 {
+		s.bg.closed = time.Now()
+	}
 	x := s.items[v.hash]
 	if v.probe {
 		x.probes--
@@ -228,20 +236,11 @@ func (s *Store) Evict(h string) error {
 	return nil
 }
 
-// SetBackground identifies the outstanding request, not a transfer rate.
-func (s *Store) SetBackground(h string, active bool) {
-	s.Lock()
-	if x := s.items[h]; x != nil {
-		x.backgroundActive = active
-	}
-	s.Unlock()
-}
-
 // These ranks are local to the background queue. Negative values must
 // never be cast to the unsigned piece priorities in the peer engine.
 const RecentBackground = 3
 
-func backgroundPriority(i int) int { return -min(65535, max(1, i-RecentBackground+2)) }
+func backgroundPriority(i, slots int) int { return -min(65535, max(1, i-slots+2)) }
 
 func (z Stats) Queue() []string {
 	if z.Foreground || z.HostPaused && !z.HDDPermit {

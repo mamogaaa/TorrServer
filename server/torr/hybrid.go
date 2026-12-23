@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"slices"
 	"strconv"
 	"time"
 
@@ -52,48 +53,35 @@ func ConfigureHybrid(h string, p hybrid.Policy) error {
 
 type job struct {
 	t        *torrent.Torrent
-	i        int
+	size     int64
 	left     int64
 	progress time.Time
 }
 
-// A shared budget measures data that arrived, not the size of requests.
-// No idle credit. At most one outstanding piece per selected torrent.
+// Optional aggregate pacing at piece boundaries. Zero never accrues debt.
 type backgroundBudget struct {
-	last, window time.Time
-	bytes, debt  int64
-	spare        bool
+	last        time.Time
+	debt, limit int64
 }
 
-func (b *backgroundBudget) update(now time.Time, received, rate int64) {
-	if b.last.IsZero() {
-		b.last = now
-		b.window = now
+func (b *backgroundBudget) update(now time.Time, received, limit int64) {
+	if limit == 0 || b.limit != limit {
+		*b = backgroundBudget{last: now, limit: limit}
+		return
 	}
-	b.debt = max(0, b.debt+received-int64(now.Sub(b.last).Seconds()*float64(rate)))
+	b.debt = max(0, b.debt+received-int64(now.Sub(b.last).Seconds()*float64(limit)))
 	b.last = now
-	b.bytes += received
-	if elapsed := now.Sub(b.window); elapsed >= 5*time.Second {
-		b.spare = float64(b.bytes) < elapsed.Seconds()*float64(rate)*0.8
-		b.window = now
-		b.bytes = 0
-	}
 }
 
 func backgroundBlocked(z hybrid.Stats) bool {
-	return !z.Online || z.HostPaused && !z.HDDPermit || z.Critical || z.Foreground || z.Cold >= z.ColdMax*9/10
+	return !z.BackgroundSettings.Enabled || z.BackgroundWait > 0 || !z.Online || z.HostPaused && !z.HDDPermit || z.Critical || z.Foreground || z.Cold >= z.ColdMax*9/10
 }
 
-// Recent titles share the same priority. Only open a fourth slot when
-// the previous five seconds used less than 80% of the shared budget.
-func candidates(z hybrid.Stats, spare bool, stalled map[string]time.Time, now time.Time) []string {
+func candidates(z hybrid.Stats, stalled map[string]time.Time, now time.Time) []string {
 	if backgroundBlocked(z) {
 		return nil
 	}
-	n := hybrid.RecentBackground
-	if spare {
-		n++
-	}
+	n := z.BackgroundSettings.Torrents
 	var out []string
 	for _, h := range z.Queue() {
 		if now.Before(stalled[h]) {
@@ -114,13 +102,13 @@ func (bt *BTServer) schedule() {
 		}
 	}
 	hybrid.Default.Run()
-	jobs := map[string]*job{}
+	jobs := map[string]map[int]*job{}
 	pending := map[string]time.Time{}
 	stalled := map[string]time.Time{}
 	since := map[string]time.Time{}
 	cursor := map[string]int{}
 	var budget backgroundBudget
-	bgLimit := capacity("TS_BACKGROUND_MIB", hybrid.MiB)
+
 	var previous *rate.Limiter
 	var ceiling rate.Limit
 	tick := time.NewTicker(250 * time.Millisecond)
@@ -146,98 +134,137 @@ func (bt *BTServer) schedule() {
 		}
 		now := time.Now()
 		blocked := backgroundBlocked(z)
-		var received int64
-		for h, j := range jobs {
+		o := z.BackgroundSettings
+		timeout := time.Duration(o.StallSeconds) * time.Second
+		var received, outstanding int64
+		for h, group := range jobs {
 			v := z.Items[h]
-			select {
-			case <-j.t.Closed():
-			default:
-				if !blocked && v.BackgroundActive && v.Background && v.Started {
-					left := j.t.PieceBytesMissing(j.i)
-					if left < j.left {
-						received += j.left - left
-						j.progress = now
-					}
-					j.left = left
-					if !hybrid.Default.Has(h, j.i) {
-						if now.Sub(j.progress) < 60*time.Second {
-							continue
+			for i, j := range group {
+				select {
+				case <-j.t.Closed():
+				default:
+					if !blocked && v.Background && v.Started && slices.Contains(v.BackgroundPieces, i) {
+						left := j.t.PieceBytesMissing(i)
+						if left < j.left {
+							received += j.left - left
+							j.progress = now
 						}
-						stalled[h] = now.Add(time.Minute)
+						j.left = left
+						if !hybrid.Default.Has(h, i) {
+							if now.Sub(j.progress) < timeout {
+								outstanding += j.size
+								continue
+							}
+							stalled[h] = now.Add(timeout)
+						}
 					}
 				}
+				hybrid.Default.StopBackground(h, i)
+				delete(group, i)
+				cursor[h] = min(cursor[h], i)
 			}
-			hybrid.Default.StopBackground(h)
-			delete(jobs, h)
+			if len(group) == 0 {
+				delete(jobs, h)
+			}
 		}
 		if blocked {
 			budget = backgroundBudget{}
 			continue
 		}
-		speedLimit := bgLimit
-		if z.Limited {
-			speedLimit = 256 * 1024
+		order := candidates(z, stalled, now)
+		for h, group := range jobs {
+			if !slices.Contains(order, h) {
+				for i, j := range group {
+					hybrid.Default.StopBackground(h, i)
+					outstanding -= j.size
+					cursor[h] = min(cursor[h], i)
+				}
+				delete(jobs, h)
+			}
 		}
-		budget.update(now, received, speedLimit)
+		budget.update(now, received, int64(o.MiBPerSecond)*hybrid.MiB)
 		if budget.debt > 0 || z.PressurePending != 0 {
 			continue
 		}
-		for _, h := range candidates(z, budget.spare, stalled, now) {
-			if jobs[h] != nil || len(jobs) >= hybrid.RecentBackground+1 {
-				continue
-			}
-			hash, ok := hashFromHex(h)
-			if !ok {
-				continue
-			}
-			tr := bt.GetTorrent(hash)
-			if tr == nil {
-				if !now.Before(pending[h]) {
-					pending[h] = now.Add(time.Minute)
-					go func() { GetTorrent(h) }()
-				}
-				if since[h].IsZero() {
-					since[h] = now
-				}
-				if now.Sub(since[h]) > 60*time.Second {
-					stalled[h] = now.Add(time.Minute)
-					delete(since, h)
-				}
-				continue
-			}
-			tr.muTorrent.Lock()
-			t := tr.Torrent
-			tr.muTorrent.Unlock()
-			if t == nil || t.Info() == nil {
-				continue
-			}
-			delete(since, h)
-			bt.mu.RLock()
-			storage := bt.storage
-			bt.mu.RUnlock()
-			if storage == nil {
-				break
-			}
-			cache := storage.GetCache(hash)
-			n := t.NumPieces()
-			for k := 0; k < n; k++ {
-				i := (cursor[h] + k) % n
-				state := t.PieceState(i)
-				if state.Complete || state.Priority != torrent.PiecePriorityNone {
+		// Fill one layer across recent titles before increasing depth. Bound
+		// outstanding bytes even when users choose 16 pieces and large torrents.
+		const maxBytes = 128 * hybrid.MiB
+		for depth := 1; depth <= o.Pieces; depth++ {
+			for _, h := range order {
+				if len(jobs[h]) != depth-1 || now.Before(stalled[h]) {
 					continue
 				}
-				left := t.PieceBytesMissing(i)
-				if hybrid.Default.StartBackground(h, func() bool {
-					return cache.ReserveCold(t, i) && t.StartBackgroundPiece(i)
-				}, func() { t.StopBackgroundPiece(i) }) {
-					tr.AddExpiredTime(90 * time.Second)
-					jobs[h] = &job{t, i, left, now}
-					cursor[h] = i
+				hash, ok := hashFromHex(h)
+				if !ok {
+					continue
 				}
-				break
+				tr := bt.GetTorrent(hash)
+				if tr == nil {
+					if !now.Before(pending[h]) {
+						pending[h] = now.Add(timeout)
+						go func() { GetTorrent(h) }()
+					}
+					if since[h].IsZero() {
+						since[h] = now
+					}
+					if now.Sub(since[h]) > timeout {
+						stalled[h] = now.Add(timeout)
+						delete(since, h)
+					}
+					continue
+				}
+				tr.muTorrent.Lock()
+				t := tr.Torrent
+				tr.muTorrent.Unlock()
+				if t == nil || t.Info() == nil {
+					if since[h].IsZero() {
+						since[h] = now
+					} else if now.Sub(since[h]) > timeout {
+						stalled[h] = now.Add(timeout)
+						delete(since, h)
+					}
+					continue
+				}
+				delete(since, h)
+				bt.mu.RLock()
+				storage := bt.storage
+				bt.mu.RUnlock()
+				if storage == nil {
+					break
+				}
+				cache := storage.GetCache(hash)
+				n := t.NumPieces()
+				for k := 0; k < n; k++ {
+					i := (cursor[h] + k) % n
+					if jobs[h][i] != nil {
+						continue
+					}
+					state := t.PieceState(i)
+					if state.Complete || state.Priority != torrent.PiecePriorityNone {
+						continue
+					}
+					size := t.Info().Piece(i).Length()
+					if outstanding+size > maxBytes {
+						break
+					}
+					left := t.PieceBytesMissing(i)
+					if hybrid.Default.StartBackground(h, i, o, func() bool {
+						return cache.ReserveCold(t, i) && t.StartBackgroundPiece(i)
+					}, func() { t.StopBackgroundPiece(i) }) {
+						tr.AddExpiredTime(90 * time.Second)
+						if jobs[h] == nil {
+							jobs[h] = map[int]*job{}
+						}
+						jobs[h][i] = &job{t, size, left, now}
+						outstanding += size
+						cursor[h] = i
+					}
+					break
+				}
 			}
 		}
 	}
+
 }
 
 // PeekCache never starts a torrent or extends its expiry.

@@ -13,6 +13,7 @@ import { StyledDialog } from 'style/CustomMaterialUiStyles'
 import useOnStandaloneAppOutsideClick from 'utils/useOnStandaloneAppOutsideClick'
 import { notifyPlayerSettingsChanged } from 'utils/PlayerPreferences'
 
+import BackgroundSettings from './BackgroundSettings'
 import { SettingsHeader, FooterSection, Content, StyledTabs, StyledTab } from './style'
 import defaultSettings from './defaultSettings'
 import { a11yProps, TabPanel } from './tabComponents'
@@ -215,6 +216,9 @@ export default function SettingsDialog({ handleClose }) {
               onChangeIndex={handleChangeIndex}
             >
               <TabPanel value={selectedTab} index={tabMain} dir={direction}>
+                <div style={{ margin: 12 }}>
+                  <BackgroundSettings />
+                </div>
                 <PrimarySettingsComponent
                   settings={settings}
                   inputForm={inputForm}
