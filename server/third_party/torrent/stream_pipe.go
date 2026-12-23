@@ -10,6 +10,7 @@ type streamPipe struct {
 	last    time.Time
 	elapsed time.Duration
 	chunks  int64
+	replies uint8
 }
 
 func (p *streamPipe) begin(now time.Time) {
@@ -40,6 +41,9 @@ func (p *streamPipe) delivered(now time.Time) {
 		p.started = now
 	}
 	p.last = now
+	if p.replies < 32 {
+		p.replies++
+	}
 	p.chunks++
 	// Discount old samples after a quarter second of busy time. Repeated
 	// stalls should slow us down without poisoning the entire connection.
@@ -54,10 +58,14 @@ func (p *streamPipe) limit(now time.Time, peers int, advertised int, timeout tim
 	floor := int64(2)
 	// Bound the initial investment in unknown peers, especially in large
 	// swarms. A slow connection falls back to two requests after one RTT.
-	if busy < 250*time.Millisecond && (p.chunks == 0 || p.chunks < 4 && now.Sub(p.last) < 250*time.Millisecond) {
-		if peers <= 3 {
+	if busy < 250*time.Millisecond && p.replies < 32 {
+		if peers == 1 {
+			// Up to 512 KiB on a solitary source. In a larger swarm keep
+			// early blocks available for other peers until we see service.
+			floor = 32
+		} else if peers <= 3 && p.replies < 8 {
 			floor = 8
-		} else if peers <= 8 {
+		} else if peers <= 8 && p.replies < 4 {
 			floor = 4
 		}
 	}

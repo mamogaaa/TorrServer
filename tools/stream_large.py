@@ -163,7 +163,7 @@ def check_share(base, digest, movie):
         assert a + b > (60 << 20) and .40 <= a / (a + b) <= .60, (a, b)
 
 
-def exercise(server, port, movie, source, torrent, seconds, fair):
+def exercise(server, port, movie, source, torrent, seconds, fair, latency=0, rate=18):
     import threading
     base = 'http://' + server
     settings = json.load(http.urlopen(base + '/settings', b'{"action":"get"}', timeout=5))
@@ -189,8 +189,13 @@ def exercise(server, port, movie, source, torrent, seconds, fair):
     with socket.create_connection((server, port), timeout=30) as sock:
         sock.sendall(b'\x13BitTorrent protocol' + bytes(8) + digest + os.urandom(20))
         assert read(sock, 68)[28:48] == digest
-        source_sock = LimitedSeed(sock) if fair else sock
-        threading.Thread(target=seed, args=(source_sock, movie), daemon=True).start()
+        if latency:
+            from stream_pipeline import Seed
+            sock.settimeout(180)
+            Seed(sock, movie, latency / 1000, rate * (1 << 20)).start()
+        else:
+            source_sock = LimitedSeed(sock) if fair else sock
+            threading.Thread(target=seed, args=(source_sock, movie), daemon=True).start()
         if fair:
             check_share(base, digest, movie)
             return
@@ -233,7 +238,13 @@ if __name__ == '__main__':
     parser.add_argument('--seconds', type=int, default=12)
     parser.add_argument('--fair', action='store_true',
                         help='test two simultaneous readers sharing one throttled seed instead of decoding')
+    parser.add_argument('--latency', type=int, default=0,
+                        help='add request latency in milliseconds on the private seed')
+    parser.add_argument('--rate', type=float, default=18,
+                        help='seed MiB/s when --latency is enabled')
     args = parser.parse_args()
+    if args.latency < 0 or not 0 < args.rate <= 1024 or (args.latency and args.fair):
+        parser.error('choose either the fair-share test or a paced seed with positive rate')
     if args.fair and not args.qa:
         parser.error('--fair requires --qa')
     args.directory.mkdir(exist_ok=True)
@@ -249,4 +260,4 @@ if __name__ == '__main__':
     if not torrent.exists() or source.stat().st_mtime_ns > torrent.stat().st_mtime_ns:
         movie.build(torrent)
     if args.qa:
-        exercise(args.qa, args.port, movie, source, torrent, args.seconds, args.fair)
+        exercise(args.qa, args.port, movie, source, torrent, args.seconds, args.fair, args.latency, args.rate)

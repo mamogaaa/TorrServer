@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +24,7 @@ var shadow = os.Getenv("TS_STREAM_PLAN") == "shadow"
 const MiB = hybrid.MiB
 
 type flow struct {
+	rangeStart, rangeEnd                                     int64 // optional bounded HTTP interval, in torrent coordinates
 	id, group, generation                                    uint64
 	sid, kind                                                string
 	pos, fileEnd, sent, high, rate, hint, first, windowBytes int64
@@ -51,10 +53,35 @@ type streamPlanner struct {
 	observations int
 }
 
+// Only bound speculative demand. ServeContent remains authoritative for
+// validation, If-Range, multipart responses and the actual bytes returned.
+func boundedRange(h http.Header, offset, length int64) (int64, int64) {
+	if len(h.Values("Range")) != 1 || h.Get("If-Range") != "" {
+		return 0, 0
+	}
+	spec, ok := strings.CutPrefix(h.Get("Range"), "bytes=")
+	if !ok {
+		return 0, 0
+	}
+	a, b, ok := strings.Cut(spec, "-")
+	if !ok {
+		return 0, 0
+	}
+	lo, e1 := strconv.ParseUint(a, 10, 63)
+	hi, e2 := strconv.ParseUint(b, 10, 63)
+	if e1 != nil || e2 != nil || hi < lo || int64(hi) >= length-1 {
+		return 0, 0
+	}
+	return offset + int64(lo), offset + int64(hi) + 1
+}
+
 func (r *Reader) Hints(req *http.Request, kind string) {
 	f := r.flow
 	if f == nil {
 		return
+	}
+	if r.file != nil {
+		f.rangeStart, f.rangeEnd = boundedRange(req.Header, r.file.Offset(), r.file.Length())
 	}
 	q := req.URL.Query()
 	for name, key := range map[string]string{"sid": "X-Torr-Sid", "generation": "X-Torr-Generation", "bitrate_bps": "X-Torr-Bitrate-Bps"} {
@@ -95,6 +122,18 @@ func (r *Reader) beforeRead() {
 	}
 	now := time.Now()
 	pos := r.file.Offset() + r.offset
+	// MIME sniffing or an ignored range can read outside the supplied
+	// interval. Never turn the hint into a hard EOF or block a real read.
+	if f.rangeEnd != 0 {
+		limit := r.file.Offset() + r.file.Length()
+		if pos >= f.rangeStart && pos < f.rangeEnd {
+			limit = f.rangeEnd
+		}
+		if limit != f.fileEnd {
+			f.fileEnd = limit
+			p.last = time.Time{}
+		}
+	}
 	fresh := !p.flows[f]
 	seek := !fresh && pos != f.pos
 	changed := fresh || seek || now.Sub(f.last) > 2*time.Second || now.Sub(p.last) >= 180*time.Millisecond
@@ -233,7 +272,7 @@ func (r *Reader) afterRead(n int, err error) {
 		f.windowBytes = 0
 		f.sample = now
 	}
-	if old/c.pieceLength != f.pos/c.pieceLength || err != nil || f.sent == int64(n) || f.confirmed >= 512*1024 && f.confirmed-int64(n) < 512*1024 {
+	if f.pos >= f.fileEnd || old/c.pieceLength != f.pos/c.pieceLength || err != nil || f.sent == int64(n) || f.confirmed >= 512*1024 && f.confirmed-int64(n) < 512*1024 {
 		c.replan(now)
 	}
 }

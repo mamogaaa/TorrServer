@@ -196,3 +196,66 @@ func TestSevenSupersededStreamWindows(t *testing.T) {
 	}
 	t.Log("maximum plan update including snapshot", maxDelay)
 }
+
+func TestBoundedRange(t *testing.T) {
+	for _, tc := range []struct {
+		header     string
+		start, end int64
+	}{
+		{"bytes=0-0", 500, 501}, {"bytes=20-30", 520, 531}, {"bytes=998-998", 1498, 1499},
+		{"bytes=15-", 0, 0}, {"bytes=-4", 0, 0}, {"bytes=999-1000", 0, 0}, {"bytes=55-54", 0, 0},
+		{"bytes=0-999", 0, 0}, {"bytes=0-1,2-3", 0, 0}, {"bytes=1-18446744073709551615", 0, 0},
+	} {
+		req := httptest.NewRequest("GET", "/stream", nil)
+		req.Header.Set("Range", tc.header)
+		a, b := boundedRange(req.Header, 500, 1000)
+		if a != tc.start || b != tc.end {
+			t.Errorf("%v: %d %d", tc, a, b)
+		}
+		req.Header.Set("If-Range", "old")
+		if _, b = boundedRange(req.Header, 500, 1000); b != 0 {
+			t.Fatal("conditional range")
+		}
+		req.Header.Del("If-Range")
+		req.Header.Add("Range", "bytes=0-0")
+		if _, b = boundedRange(req.Header, 500, 1000); b != 0 {
+			t.Fatal("multiple ranges")
+		}
+	}
+}
+
+func TestStreamPlanRespectsRangeEnd(t *testing.T) {
+	c, tor := newPlanTestCache(t)
+	r := c.NewReader(tor.Files()[0])
+	req := httptest.NewRequest("GET", "/stream?sid=bounded", nil)
+	u := c.pieceLength
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", 10*u, 12*u-1))
+	r.Hints(req, "playback")
+	end := r.Classify(false)
+	t.Cleanup(func() { c.CloseReader(r); end() })
+	if _, e := r.Seek(10*u, 0); e != nil {
+		t.Fatal(e)
+	}
+	r.beforeRead()
+	r.afterRead(int(u), nil)
+	s := c.GetState()
+	if len(s.Plan) != 1 || s.Plan[11].Priority != 5 {
+		t.Fatalf("request crossed bounded range %+v", s.Plan)
+	}
+	if _, e := r.Seek(11*u, 0); e != nil {
+		t.Fatal(e)
+	}
+	r.beforeRead()
+	r.afterRead(int(u), nil)
+	if s = c.GetState(); len(s.Plan) != 0 {
+		t.Fatalf("work past response %+v", s.Plan)
+	}
+	// ServeContent is allowed to ignore a hint. This must not deadlock.
+	if _, e := r.Seek(12*u, 0); e != nil {
+		t.Fatal(e)
+	}
+	r.beforeRead()
+	if s = c.GetState(); s.Plan[12].Priority != 5 {
+		t.Fatalf("unserved read %+v", s.Plan)
+	}
+}

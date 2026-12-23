@@ -155,3 +155,29 @@ same cold file. The 64 MiB verified read cache also serves recent direct writes.
 GET /hybrid reports PressurePending (current bytes), PressureBytes (committed
 bytes), PressureBatches (successful syncs) and PressureFallback (bytes routed
 back to the SSD path). Cumulative counters reset when the process restarts.
+
+### Request pipeline and bounded responses
+
+A connection serving a stream estimates throughput only while it has
+requests outstanding. Recent useful replies raise its allowed queue depth,
+subject to the peer's advertised limit. A solitary peer can start with
+up to 32 blocks, falling to eight for 2–3 peers, four for 4–8 peers and
+two for larger swarms. During sparse playback the writer refills earlier
+to hide a round trip. These are blocks within the existing piece plan.
+
+A single explicit byte range caps speculative playback at its final piece.
+The first and last pieces can extend past the requested bytes so they can be
+verified. HTTP handling retains control over the actual response. Conditional
+ranges, multipart requests, and reads outside a range hint use the normal
+file boundary. A completed HTTP interval does not change Auto policy.
+
+Use the isolated 100 GiB setup described above, with a cold cache before
+each invocation. Run from the repository root with Python assertions on.
+
+- `python3 tools/stream_pipeline.py TEMP_DIR --qa QA_HOST --latency 120 --rate 18`
+  reads four aligned 24 MiB ranges at 0, 72, 17 and 93 GiB. It compares all
+  bytes and reports response milestones and seed payload volume. It models
+  request latency and link serialization separately. It does not model loss.
+- `python3 tools/stream_large.py TEMP_DIR --qa QA_HOST --seconds 12 --latency 120 --rate 18`
+  exercises the decoder on that same paced source. Use without latency to
+  repeat the original LAN measurement.

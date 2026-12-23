@@ -8,7 +8,7 @@ import (
 func TestStreamPipeColdBounds(t *testing.T) {
 	var p streamPipe
 	now := time.Unix(100, 0)
-	for _, tc := range []struct{ peers, advertised, want int }{{1, 250, 8}, {1, 3, 3}, {6, 250, 4}, {9, 250, 2}, {40, 1, 1}} {
+	for _, tc := range []struct{ peers, advertised, want int }{{1, 250, 32}, {2, 250, 8}, {1, 3, 3}, {6, 250, 4}, {9, 250, 2}, {40, 1, 1}} {
 		if got := p.limit(now, tc.peers, tc.advertised, time.Second); got != tc.want {
 			t.Fatal(tc, got)
 		}

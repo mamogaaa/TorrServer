@@ -653,6 +653,11 @@ func (cn *connection) fillWriteBuffer(msg func(pp.Message) bool) {
 			return
 		}
 		cn.requestsLowWater = len(cn.requests) / 2
+		// Refill before a sparse high-latency source runs out of work.
+		// Never expand the peer's advertised window or the stream plan.
+		if len(cn.t.stream.lanes) > 0 && len(cn.t.conns) <= 3 && len(cn.requests) >= 16 {
+			cn.requestsLowWater = len(cn.requests) * 3 / 4
+		}
 	}
 
 	cn.upload(msg)
