@@ -42,7 +42,7 @@ func (t *Torrent) SetStreamPlan(prio map[int]int, lanes []StreamLane, owners map
 // successful delivery of a confirmed contiguous HTTP range, let requests
 // already on the wire survive the gap to the next range for up to 120 ms.
 // A new head (including a seek) or withdrawn demand reconciles them sooner.
-func (t *Torrent) SetStreamPlanAfterRange(prio map[int]int, lanes []StreamLane, owners map[int]uint64, offsets map[int]int64, completed uint64) {
+func (t *Torrent) SetStreamPlanAfterRange(prio map[int]int, lanes []StreamLane, owners map[int]uint64, offsets map[int]int64, completed uint64, partial ...int) {
 	t.cl.lock()
 	defer t.cl.unlock()
 	if t.closed.IsSet() {
@@ -103,10 +103,17 @@ func (t *Torrent) SetStreamPlanAfterRange(prio map[int]int, lanes []StreamLane, 
 		}
 		if urgent {
 			completed = 0
+			partial = nil
 		}
-		if t.cancelExceptRange(oldOwners, completed) {
+		if t.cancelExceptRange(oldOwners, completed, partial...) {
 			var timer *time.Timer
-			timer = time.AfterFunc(120*time.Millisecond, func() {
+			grace := 120 * time.Millisecond
+			// Keep already-issued blocks for one HDD scheduling tick. This
+			// never creates new demand and an urgent read supersedes it.
+			if len(partial) > 0 {
+				grace = 400 * time.Millisecond
+			}
+			timer = time.AfterFunc(grace, func() {
 				t.cl.lock()
 				defer t.cl.unlock()
 				if t.stream.handoff == timer {

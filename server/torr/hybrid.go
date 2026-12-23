@@ -189,6 +189,7 @@ func (bt *BTServer) schedule() {
 		// Fill one layer across recent titles before increasing depth. Bound
 		// outstanding bytes even when users choose 16 pieces and large torrents.
 		const maxBytes = 128 * hybrid.MiB
+		partials := map[string][]int{}
 		for depth := 1; depth <= o.Pieces; depth++ {
 			for _, h := range order {
 				if len(jobs[h]) != depth-1 || now.Before(stalled[h]) {
@@ -234,13 +235,20 @@ func (bt *BTServer) schedule() {
 				}
 				cache := storage.GetCache(hash)
 				n := t.NumPieces()
-				for k := 0; k < n; k++ {
+				if _, ok := partials[h]; !ok {
+					partials[h] = cache.ResumePieces(t)
+				}
+				resume := partials[h]
+				for k := -len(resume); k < n; k++ {
 					i := (cursor[h] + k) % n
+					if k < 0 {
+						i = resume[k+len(resume)]
+					}
 					if jobs[h][i] != nil {
 						continue
 					}
 					state := t.PieceState(i)
-					if state.Complete || state.Priority != torrent.PiecePriorityNone {
+					if state.Complete || state.Checking || state.Priority != torrent.PiecePriorityNone {
 						continue
 					}
 					size := t.Info().Piece(i).Length()
@@ -257,7 +265,9 @@ func (bt *BTServer) schedule() {
 						}
 						jobs[h][i] = &job{t, size, left, now}
 						outstanding += size
-						cursor[h] = i
+						if k >= 0 {
+							cursor[h] = i
+						}
 					}
 					break
 				}

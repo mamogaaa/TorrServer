@@ -26,7 +26,8 @@ var shadow = os.Getenv("TS_STREAM_PLAN") == "shadow"
 const MiB = hybrid.MiB
 
 type flow struct {
-	focused                                                  bool // inferred image read, eligible for promotion after sustained delivery
+	rangeLimit                                               int64 // file end, for eligible session-scoped adjacent ranges only
+	focused                                                  bool  // inferred image read, eligible for promotion after sustained delivery
 	http, finished                                           bool
 	outcome                                                  string
 	readBytes                                                int64
@@ -52,9 +53,12 @@ type playbackSpan struct {
 	until                time.Time
 }
 type streamPlanner struct {
-	mkv       mkvWarm
-	httpStats state.HTTPStats
-	playback  []playbackSpan
+	ends        []deliveredRange
+	partial     []int
+	videoOwners map[uint64]bool
+	mkv         mkvWarm
+	httpStats   state.HTTPStats
+	playback    []playbackSpan
 	sync.Mutex
 	flows        map[*flow]bool
 	generations  map[string]uint64
@@ -128,8 +132,14 @@ func (r *Reader) Hints(req *http.Request, kind string) {
 			f.focused = true
 		}
 	}
-	// Only the caller tracking adjacent HTTP requests knows this is a
-	// continuation. Never widen a conditional, multipart or anonymous read.
+	// A single request without an explicit hint remains bounded. Only
+	// consider inferring continuity for matching, ordinary playback GETs.
+	span := f.rangeEnd - f.rangeStart
+	if req.Method == http.MethodGet && kind == "playback" && f.sid != "" && len(q["sid"]) == 1 &&
+		len(q["generation"]) <= 1 && len(q["focus"]) == 0 && len(q["contiguous"]) == 0 && len(req.Header.Values("If-Range")) == 0 &&
+		span >= 512*1024 && span <= 16*MiB && (q.Get("generation") == "" || f.explicit) {
+		f.rangeLimit = r.file.Offset() + r.file.Length()
+	}
 	if req.Method == http.MethodGet && kind == "playback" && f.sid != "" &&
 		!f.focused && f.rangeEnd != 0 && len(req.Header.Values("If-Range")) == 0 &&
 		len(q["contiguous"]) == 1 && q.Get("contiguous") == "1" {
@@ -303,7 +313,7 @@ func (r *Reader) afterRead(n int, err error) {
 	// For a short contiguous response the final HTTP Write decides
 	// whether this is a successful handoff or a cancellation. A blocked
 	// writer is still covered by the normal tick and disconnect callback.
-	if f.http && f.continuationEnd != 0 && f.pos == f.rangeEnd && (err == nil || err == io.EOF) {
+	if f.http && (f.continuationEnd != 0 || f.rangeLimit != 0) && f.pos == f.rangeEnd && (err == nil || err == io.EOF) {
 		return
 	}
 	if f.pos >= f.fileEnd || old/c.pieceLength != f.pos/c.pieceLength || err != nil || f.readBytes == int64(n) || !f.http && f.confirmed >= 512*1024 && f.confirmed-int64(n) < 512*1024 {
@@ -413,7 +423,10 @@ func (r *Reader) detach() {
 			hybrid.Default.StreamBudget(f.session, false, 0)
 		}
 		var completed uint64
-		if f.http && f.continuationEnd != 0 && !f.stale && !r.cancelled() &&
+		if !r.cancelled() {
+			p.learn(f, time.Now())
+		}
+		if f.http && (f.continuationEnd != 0 || f.rangeLimit != 0) && !f.stale && !r.cancelled() &&
 			f.outcome == "complete" && f.pos == f.rangeEnd && f.sent == f.rangeEnd-f.rangeStart {
 			completed = f.id
 		}
@@ -543,12 +556,23 @@ func (c *Cache) replanAfterRange(now time.Time, completed uint64) {
 	flows := make([]*flow, 0, len(p.flows))
 	counts := map[uint64]int{}
 	var required int64
+	paired := map[uint64]int64{}
+	adjacentFlows := map[*flow]bool{}
 	spare := true
 	for f := range p.flows {
 		flows = append(flows, f)
 		if f.active(now) {
 			counts[f.group]++
-			required += f.rate
+			if pref && p.adjacent(f, now) {
+				adjacentFlows[f] = true
+				// Adjacent GETs share a playback clock, not two video bitrates.
+				if f.rate > paired[f.group] {
+					required += f.rate - paired[f.group]
+					paired[f.group] = f.rate
+				}
+			} else {
+				required += f.rate
+			}
 			if f.pos >= 0 && f.pos < f.fileEnd && !c.blocks[f.pos/c.pieceLength].Completion().Complete {
 				spare = false
 			}
@@ -598,9 +622,12 @@ func (c *Cache) replanAfterRange(now time.Time, completed uint64) {
 		// only in the planner. Keep fileEnd intact so completing this response
 		// immediately drops the window, even before Close.
 		planEnd := f.fileEnd
+		adjacent := adjacentFlows[f]
 		continuing := active && pref && f.continuationEnd != 0 && f.fileEnd == f.rangeEnd
 		if continuing {
 			planEnd = f.continuationEnd
+		} else if adjacent {
+			planEnd = f.rangeLimit
 		}
 		remain := planEnd - f.pos
 		var buffered int64
@@ -629,7 +656,11 @@ func (c *Cache) replanAfterRange(now time.Time, completed uint64) {
 		groups := max(1, len(counts))
 		share := min(budget, c.capacity/2) / int64(groups*max(1, counts[f.group]))
 		window := int64(1)
-		if continuing {
+		if adjacent {
+			// Several seconds of near demand even when the head is missing.
+			// Keep the existing per-reader and global fairness budgets.
+			window = min(share, 64*MiB, max(4*unit, 6*f.rate))
+		} else if continuing {
 			// A short range may already be on SSD. Start immediately, but
 			// never acquire the wide spare-bandwidth window on this hint.
 			window = min(share, 32*MiB, 3*f.rate)
@@ -660,7 +691,7 @@ func (c *Cache) replanAfterRange(now time.Time, completed uint64) {
 		if !active && !f.waiting && (f.stale || f.video() || now.Sub(f.last) > 250*time.Millisecond) {
 			end = i
 		}
-		if active && pref && !shadow && (continuing || f.confirmed >= min(unit, 512*1024)) {
+		if active && pref && !shadow && (continuing || adjacent || f.confirmed >= min(unit, 512*1024)) {
 			for j := i + 1; j < end && j <= i+3 && int64(j-i)*unit <= 16*MiB; j++ {
 				c.blocks[j].Warm()
 			}
@@ -724,6 +755,21 @@ func (c *Cache) replanAfterRange(now time.Time, completed uint64) {
 			}
 		}
 	}
+	var handoff []int
+	for i, old := range p.plan {
+		if _, still := d[i]; !still && p.videoOwners[old.Owner] && t.PieceState(i).Partial {
+			p.rememberPartial(i)
+			if len(flows) == 0 && hybrid.Default.Policy(c.hash.HexString()).Background {
+				handoff = append(handoff, i)
+			}
+		}
+	}
+	p.videoOwners = make(map[uint64]bool)
+	for _, f := range flows {
+		if f.kind == "playback" && !f.focused && !f.stale {
+			p.videoOwners[f.id] = true
+		}
+	}
 	p.plan = d
 	if shadow {
 		return
@@ -761,7 +807,7 @@ func (c *Cache) replanAfterRange(now time.Time, completed uint64) {
 	for k, v := range d {
 		byPiece[k] = v.Owner
 	}
-	t.SetStreamPlanAfterRange(prios, lanes, byPiece, offsets, completed)
+	t.SetStreamPlanAfterRange(prios, lanes, byPiece, offsets, completed, handoff...)
 }
 
 // Join only exactly adjacent, delivered ranges with an explicit viewer

@@ -1,6 +1,9 @@
 package torrent
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // StreamCancelStats counts per-peer requests, including duplicates. Bytes
 // denotes the payload requested by the queued CANCELs, not bytes saved.
@@ -26,13 +29,13 @@ func (t *Torrent) cancelUnusedRequests() {
 	t.cancelExceptRange(nil, 0)
 }
 
-func (t *Torrent) cancelExceptRange(owners map[int]uint64, completed uint64) bool {
+func (t *Torrent) cancelExceptRange(owners map[int]uint64, completed uint64, partial ...int) bool {
 	kept := false
 	for c := range t.conns {
 		for r := range c.requests {
 			i := int(r.Index)
 			if t.piecePriority(i) == PiecePriorityNone && !t.wantPieceIndex(i) {
-				if completed != 0 && owners[i] == completed {
+				if (completed != 0 && owners[i] == completed) || slices.Contains(partial, i) {
 					kept = true
 					continue
 				}

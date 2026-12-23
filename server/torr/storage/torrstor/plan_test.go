@@ -21,11 +21,15 @@ func newPlanTestCache(t *testing.T) (*Cache, *torrent.Torrent) {
 
 func newPlanTestTorrent(t *testing.T, info *metainfo.Info, capacity int64) (*Cache, *torrent.Torrent) {
 	t.Helper()
+	return newPlanTestStore(t, info, capacity, 64*MiB, 128*MiB)
+}
+func newPlanTestStore(t *testing.T, info *metainfo.Info, capacity, hot, cold int64) (*Cache, *torrent.Torrent) {
+	t.Helper()
 	initTestSettings(t)
 	if !planEnabled || shadow {
 		t.Skip()
 	}
-	store, err := hybrid.Open(t.TempDir(), t.TempDir(), 64*MiB, 128*MiB)
+	store, err := hybrid.Open(t.TempDir(), t.TempDir(), hot, cold)
 	if err != nil {
 		t.Fatal(err)
 	}

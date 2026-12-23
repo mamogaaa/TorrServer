@@ -248,3 +248,24 @@ func TestStreamCancelRangeHandoff(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamCancelPartialPickup(t *testing.T) {
+	for _, take := range []bool{false, true} {
+		tr, a, _, r := cancelFixture(t)
+		sendTestRequest(a, r)
+		tr.SetStreamPlanAfterRange(nil, nil, nil, nil, 0, 0)
+		if tr.StreamPending()[0] != 1 {
+			t.Fatal("lost partial in flight")
+		}
+		if take && !tr.StartBackgroundPiece(0) {
+			t.Fatal("cannot finish")
+		}
+		time.Sleep(500 * time.Millisecond)
+		if (tr.StreamPending()[0] == 1) != take {
+			t.Fatal(take, tr.StreamPending())
+		}
+		if take {
+			tr.StopBackgroundPiece(0)
+		}
+	}
+}
