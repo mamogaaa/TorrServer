@@ -112,3 +112,15 @@ still applies its ordinary connection limit and dial rate. Established
 connections and handshakes keep their normal deadlines. A sparse swarm
 without alternatives keeps the full transport timeout. The passive cache
 snapshot includes `DialAttempts`, `DialQueue` and `DialRotations`.
+
+### Optional host free-space guard
+
+For a thin-provisioned VM, set TS_HOST_GUARD=1 to require positive permission
+from its storage host for background downloads. While the pool has headroom,
+atomically renew an empty regular file named .ts-bg-ready in the cold volume
+every 15 seconds. Keep clocks synchronized. If the lease expires after 45 seconds,
+is absent, or the cold worker goes offline, queued background jobs stop. Playback,
+verified writes to cold storage and saved policies remain available.
+GET /hybrid exposes HostGuard and HostPaused. This does not impose disk limits
+on foreground streams, temporary files written by players, or other services.
+The default without the environment variable is unchanged.

@@ -104,7 +104,7 @@ func (bt *BTServer) schedule() {
 		} else if z.Hot < z.HotMax*3/4*60/100 {
 			paused = false
 		}
-		blocked := paused || z.Critical || !z.Online || z.Cold >= z.ColdMax*9/10
+		blocked := z.HostPaused || paused || z.Critical || !z.Online || z.Cold >= z.ColdMax*9/10
 		for id, j := range jobs {
 			select {
 			case <-j.t.Closed():

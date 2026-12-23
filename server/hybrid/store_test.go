@@ -378,3 +378,54 @@ func TestUploadColdMissIsAsynchronous(t *testing.T) {
 	}
 	t.Fatal("no retry")
 }
+
+func TestBackgroundHostGuard(t *testing.T) {
+	t.Setenv("TS_HOST_GUARD", "1")
+	s, h, b := fixture(t)
+	if err := s.Configure(h, Policy{Pin: true}, 8*MiB); err != nil {
+		t.Fatal(err)
+	}
+	lease := filepath.Join(s.cold, ".ts-bg-ready")
+	check := func(want bool) {
+		t.Helper()
+		s.checkHostAt = time.Time{}
+		if err := s.drain(); err != nil {
+			t.Fatal(err)
+		}
+		z := s.Snapshot()
+		if !z.Online || !z.HostGuard || z.HostPaused != want || (len(z.Queue()) == 0) != want || !z.Items[h].Started {
+			t.Fatal(z)
+		}
+	}
+	check(true)
+	if err := s.Put(h, 0, b); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if !s.Has(h, 0) || s.Snapshot().Cold == 0 {
+		t.Fatal("verified data did not drain")
+	}
+	if err := os.WriteFile(lease, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	for _, dt := range []time.Duration{-time.Minute, time.Minute} {
+		stamp := time.Now().Add(dt)
+		if err := os.Chtimes(lease, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		check(true)
+	}
+	if err := os.Remove(lease); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".ts-volume", lease); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	t.Setenv("TS_HOST_GUARD", "0")
+	other, _, _ := fixture(t)
+	if err := other.drain(); err != nil || other.Snapshot().HostPaused || other.Snapshot().HostGuard {
+		t.Fatal("opt-in required")
+	}
+}

@@ -45,14 +45,16 @@ type Item struct {
 	hot, cold, cached int64
 }
 type Store struct {
-	drainCursor       string
-	fifo              []string
-	warming           map[string]bool
-	uploadBusy        bool
-	saveMu            sync.Mutex
-	BeforePurge       func(string)
-	heartbeat         time.Time
-	scratch, reserved int64
+	drainCursor           string
+	hostGuard, hostPaused bool
+	checkHostAt           time.Time
+	fifo                  []string
+	warming               map[string]bool
+	uploadBusy            bool
+	saveMu                sync.Mutex
+	BeforePurge           func(string)
+	heartbeat             time.Time
+	scratch, reserved     int64
 
 	sync.Mutex
 	items                                  map[string]*Item
@@ -78,7 +80,7 @@ func Open(hot, cold string, hotMax, coldMax int64) (*Store, error) {
 	if err := os.MkdirAll(hot, 0700); err != nil {
 		return nil, err
 	}
-	s := &Store{warming: map[string]bool{}, hot: hot, cold: cold, hotMax: hotMax, coldMax: coldMax, items: map[string]*Item{}, sessions: map[*Session]bool{}, lanes: make(chan struct{}, 4), memory: map[string][]byte{}, changed: make(chan struct{}, 1)}
+	s := &Store{hostGuard: os.Getenv("TS_HOST_GUARD") == "1", warming: map[string]bool{}, hot: hot, cold: cold, hotMax: hotMax, coldMax: coldMax, items: map[string]*Item{}, sessions: map[*Session]bool{}, lanes: make(chan struct{}, 4), memory: map[string][]byte{}, changed: make(chan struct{}, 1)}
 	b, err := os.ReadFile(filepath.Join(hot, "index.json"))
 	if err == nil {
 		if err = json.Unmarshal(b, &s.items); err != nil {
@@ -387,10 +389,30 @@ func (s *Store) Invalidate(h string, i int) {
 		s.dirty = true
 	}
 }
+
+// The storage host renews an empty regular file while its pool has headroom.
+func hostAllowsBackground(path string, now time.Time) bool {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() != 0 {
+		return false
+	}
+	age := now.Sub(st.ModTime())
+	return age >= -10*time.Second && age < 45*time.Second
+}
+
 func (s *Store) drain() error {
 	b, e := os.ReadFile(filepath.Join(s.cold, ".ts-volume"))
 	if e != nil || strings.TrimSpace(string(b)) != "ts-hybrid-v1" {
 		return errors.New("cold volume not mounted")
+	}
+	// This is the single cold-volume worker. Never stat NFS in Snapshot,
+	// the scheduler, or a request handler.
+	if s.hostGuard && !time.Now().Before(s.checkHostAt) {
+		ok := hostAllowsBackground(filepath.Join(s.cold, ".ts-bg-ready"), time.Now())
+		s.Lock()
+		s.hostPaused = !ok
+		s.Unlock()
+		s.checkHostAt = time.Now().Add(2 * time.Second)
 	}
 	s.Lock()
 	s.online = true
