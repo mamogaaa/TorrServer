@@ -32,6 +32,7 @@ func defaultPolicy() Policy { return Policy{Prefetch: true, Background: true} }
 
 type Item struct {
 	playingUntil time.Time
+	epoch        uint64
 	Policy
 	Explicit    bool
 	Started     bool
@@ -45,6 +46,9 @@ type Item struct {
 }
 type Store struct {
 	drainCursor       string
+	fifo              []string
+	warming           map[string]bool
+	uploadBusy        bool
 	saveMu            sync.Mutex
 	BeforePurge       func(string)
 	heartbeat         time.Time
@@ -74,7 +78,7 @@ func Open(hot, cold string, hotMax, coldMax int64) (*Store, error) {
 	if err := os.MkdirAll(hot, 0700); err != nil {
 		return nil, err
 	}
-	s := &Store{hot: hot, cold: cold, hotMax: hotMax, coldMax: coldMax, items: map[string]*Item{}, sessions: map[*Session]bool{}, lanes: make(chan struct{}, 4), memory: map[string][]byte{}, changed: make(chan struct{}, 1)}
+	s := &Store{warming: map[string]bool{}, hot: hot, cold: cold, hotMax: hotMax, coldMax: coldMax, items: map[string]*Item{}, sessions: map[*Session]bool{}, lanes: make(chan struct{}, 4), memory: map[string][]byte{}, changed: make(chan struct{}, 1)}
 	b, err := os.ReadFile(filepath.Join(hot, "index.json"))
 	if err == nil {
 		if err = json.Unmarshal(b, &s.items); err != nil {
@@ -298,10 +302,11 @@ func (s *Store) Read(h string, i int, want metainfo.Hash) ([]byte, error) {
 			return data, nil
 		}
 		x := s.items[h]
-		if x == nil || i >= len(x.Locations) || x.Locations[i] == 0 {
+		if x == nil || x.Purge || i >= len(x.Locations) || x.Locations[i] == 0 {
 			s.Unlock()
 			return nil, os.ErrNotExist
 		}
+		epoch := x.epoch
 		loc, n, off := x.Locations[i], x.size(i), int64(i)*x.Unit
 		s.Unlock()
 		var b []byte
@@ -343,11 +348,17 @@ func (s *Store) Read(h string, i int, want metainfo.Hash) ([]byte, error) {
 			s.misses++
 			return nil, io.ErrUnexpectedEOF
 		}
-		s.reads++
-		if s.memorySize+len(b) > 64*MiB {
-			s.memory = map[string][]byte{}
-			s.memorySize = 0
+		if x.Purge || s.items[h] != x || x.epoch != epoch || x.Locations[i] == 0 {
+			return nil, os.ErrNotExist
 		}
+		s.reads++
+		for s.memorySize+len(b) > 64*MiB && len(s.fifo) > 0 {
+			oldest := s.fifo[0]
+			s.fifo = s.fifo[1:]
+			s.memorySize -= len(s.memory[oldest])
+			delete(s.memory, oldest)
+		}
+		s.fifo = append(s.fifo, key)
 		s.memory[key] = b
 		s.memorySize += len(b)
 		return b, nil
@@ -362,6 +373,17 @@ func (s *Store) Invalidate(h string, i int) {
 	defer s.Unlock()
 	if x := s.items[h]; x != nil && i < len(x.Locations) {
 		x.set(i, 0)
+		key := s.path(h, i)
+		if b := s.memory[key]; b != nil {
+			s.memorySize -= len(b)
+			delete(s.memory, key)
+			for k, v := range s.fifo {
+				if v == key {
+					s.fifo = append(s.fifo[:k], s.fifo[k+1:]...)
+					break
+				}
+			}
+		}
 		s.dirty = true
 	}
 }
@@ -390,6 +412,7 @@ func (s *Store) drain() error {
 		_, cached, _ := x.usage()
 		if x.readers+x.probes == 0 && (x.Purge || s.cleaning && !x.Pin && !time.Now().Before(x.playingUntil) && cached > 0) {
 			x.Purge = true
+			x.epoch++
 			x.Started = false
 			s.dirty = true
 			s.Unlock()
@@ -411,6 +434,13 @@ func (s *Store) drain() error {
 				s.memorySize -= len(s.memory[key])
 				delete(s.memory, key)
 			}
+			kept := s.fifo[:0]
+			for _, key := range s.fifo {
+				if s.memory[key] != nil {
+					kept = append(kept, key)
+				}
+			}
+			s.fifo = kept
 			clear(x.Locations)
 			x.hot = 0
 			x.cold = 0

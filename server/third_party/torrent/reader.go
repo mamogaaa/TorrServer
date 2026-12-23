@@ -226,6 +226,12 @@ func (r *reader) readOnceAt(b []byte, pos int64, ctxErr *error) (n int, err erro
 		// Update the rest of the piece completions in the readahead window, without alerting to
 		// changes (since only the first piece, the one above, could have generated the read error
 		// we're currently handling).
+		if r.managed {
+			// Managed readers have no implicit range. The external planner
+			// will schedule the missing piece after the completion change.
+			r.t.cl.unlock()
+			continue
+		}
 		if r.pieces.begin != firstPieceIndex {
 			panic(fmt.Sprint(r.pieces.begin, firstPieceIndex))
 		}

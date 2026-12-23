@@ -1500,6 +1500,11 @@ another:
 				return true
 			}
 			more, err := c.sendChunk(r, msg)
+			if err == errUploadPending {
+				res.Cancel()
+				c.setRetryUploadTimer(25 * time.Millisecond)
+				return true
+			}
 			if err != nil {
 				i := pieceIndex(r.Index)
 				if c.t.pieceComplete(i) {
@@ -1616,11 +1621,24 @@ func (c *connection) postCancel(r request) bool {
 	return true
 }
 
+var errUploadPending = errors.New("waiting for upload storage")
+
 func (c *connection) sendChunk(r request, msg func(pp.Message) bool) (more bool, err error) {
 	// Count the chunk being sent, even if it isn't.
 	b := make([]byte, r.Length)
 	p := c.t.info.Piece(int(r.Index))
-	n, err := c.t.readAt(b, p.Offset()+int64(r.Begin))
+	var n int
+	if src, ok := c.t.pieces[r.Index].Storage().PieceImpl.(interface {
+		TryUpload([]byte, int64) (int, error, bool)
+	}); ok {
+		var ready bool
+		n, err, ready = src.TryUpload(b, int64(r.Begin))
+		if !ready {
+			return false, errUploadPending
+		}
+	} else {
+		n, err = c.t.readAt(b, p.Offset()+int64(r.Begin))
+	}
 	if n != len(b) {
 		if err == nil {
 			panic("expected error")

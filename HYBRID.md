@@ -7,8 +7,8 @@ Enforce filesystem quotas independently. TS_HOT_MIB defaults to 7168 and
 TS_COLD_MIB to 1003520. Leave headroom for metadata, in-flight pieces
 and filesystem allocation. Keep the index on local storage.
 
-Use the torrent details panel to change policy. Stream is the safe default
-for unconfigured entries. Prefetch expands the playback reader window.
+Use the torrent details panel to change policy. Auto is the default for unconfigured entries. Stream only requests
+what readers demand. Prefetch expands the playback reader window.
 Auto also schedules the rest after playback. Pin starts immediately and
 prevents automatic eviction. The two toggles are independent when unpinned.
 Policies follow the info hash, independently of the media category.
@@ -24,7 +24,7 @@ authenticated API group. Protect the server at the network boundary.
 
 Use &intent=probe on /stream technical reads. They share the piece store,
 but do not update watch state, start completion, or count as viewers.
-The native engine handles reader priority. Background admission is limited
+The bundled engine schedules managed readers directly. Background admission is limited
 in whole pieces, so instantaneous throughput can exceed the long-term
 target. Shared upload limits also respect the configured upload ceiling.
 Reading cold data checks its torrent digest. A missing piece needs peers.
@@ -34,3 +34,38 @@ compiling server/cmd if changing the UI. The release includes generated
 assets. Run go test -race ./hybrid from server and test the platform build.
 To disable, unset TS_HYBRID and restart. Keep the hot index with the
 corresponding cold directory across restarts.
+
+
+## Streaming
+
+Use `intent=playback&sid=<opaque-session>&bitrate_bps=<bits-per-second>`.
+Reuse the session across requests. On a deliberate seek, use `intent=seek`
+and increment `generation` if the player owns a monotonic sequence. Omit
+generation for clients with independent concurrent ranges. Do not send
+credentials in sid. Audio can share the viewer id. Probe, subtitle, preview
+and background requests do not start Auto. An urgent keyframe lookup uses
+`intent=lookup` and only asks for its current piece.
+
+A confirmed reader gets a near window based on estimated consumption. Extra
+lookahead needs spare delivery capacity and at least two seconds buffered.
+Priorities 5 and 4 cover immediate demand and imminent deadlines, 3 is near
+read-ahead, 2 is surplus read-ahead and 1 is background. The scheduler shares
+urgent work across sessions at each peer. Different swarms still depend on
+their own available peers. Verified blocks are shared. Unverified partial
+pieces may move to unlinked SSD scratch with their bitmap kept in memory.
+They do not survive restart. The cold reader verifies and queues up to two
+asynchronous reads, including at most one for seeding. A stalled NFS write
+can cause Online to go false if the drain heartbeat is older than 10 seconds.
+
+Open `/#/torrent/<40-hex-infohash>` for Details, then open the full cache
+map. Inspect reader intent, deadline slack, pending requests and recent
+arrivals separately. Idle partial pieces do not indicate active requests.
+POST `/cache` with `{"action":"peek","hash":"<infohash>"}` is passive.
+Use `TS_STREAM_PLAN=shadow` for telemetry with the original reader or
+`TS_STREAM_PLAN=legacy` to disable the new scheduling path at startup.
+
+From server, run
+`go test -tags=nosqlite -race -ldflags=-checklinkname=0 ./hybrid ./torr/... ./web/api github.com/anacrolix/torrent`.
+For a rollback, stop new sessions, wait for readers to exit and replace the
+binary with the previous hybrid image using the same index and volumes.
+Check /echo, /hybrid and a known cached Range before reopening traffic.

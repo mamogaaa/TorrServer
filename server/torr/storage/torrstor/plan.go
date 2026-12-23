@@ -392,9 +392,16 @@ func (c *Cache) replan(now time.Time) {
 		if active && pref {
 			// A fresh HTTP range may just be a header or index. Admit only its head.
 			if f.confirmed >= min(512*1024, unit) {
-				window = min(share, max(2*unit, 3*f.rate))
-				if deficit || !spare {
+				// Keep a time-based near window even below target rate. Two
+				// pieces alone may cover less than a second of UHD. Requiring
+				// two seconds already cached before admitting those bytes would
+				// permanently lock fast streams out of read-ahead.
+				window = min(share, max(2*unit, min(32*MiB, 3*f.rate)))
+				if f.confirmed < unit {
 					window = min(window, 2*unit-f.pos%unit)
+				}
+				if deficit {
+					window = min(window, max(2*unit, 5*f.rate/2))
 				}
 				if spare && seconds >= 2 && f.confirmed >= unit {
 					horizon := int64(8)
@@ -408,6 +415,11 @@ func (c *Cache) replan(now time.Time) {
 		end := min(len(c.blocks), i+96, int((f.pos+min(remain, max(1, window))+unit-1)/unit))
 		if !active && !f.waiting && (f.stale || f.video() || now.Sub(f.last) > 250*time.Millisecond) {
 			end = i
+		}
+		if active && pref && !shadow && f.confirmed >= min(unit, 512*1024) {
+			for j := i + 1; j < end && j <= i+3 && int64(j-i)*unit <= 16*MiB; j++ {
+				c.blocks[j].Warm()
+			}
 		}
 		row := &state.ReaderState{Useful: f.useful, Repeated: f.repeated, Deficit: deficit && active, Start: i, Reader: i, End: end, ID: f.id, Group: f.group, Generation: f.generation, Intent: f.kind, Mode: mode, Offset: f.pos, Rate: f.rate, Sent: f.sent, FirstMS: f.first, BufferMS: buffered * 1000 / f.rate, Window: max(0, min(f.fileEnd, int64(end)*unit)-f.pos)}
 		if f.waiting {

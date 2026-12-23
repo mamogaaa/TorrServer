@@ -584,6 +584,16 @@ func (cl *Client) dialFirst(ctx context.Context, addr string) dialResult {
 			if peerNetworkEnabled(parseNetworkString(network), cl.config) {
 				left++
 				go func() {
+					// Prefer TCP on a close race. uTP remains available for peers
+					// without a TCP path. A cancelled loser never enters conntrack.
+					if cl.config.StreamDials && !cl.config.DisableTCP && parseNetworkString(network).Udp {
+						select {
+						case <-ctx.Done():
+							resCh <- dialResult{}
+							return
+						case <-time.After(35 * time.Millisecond):
+						}
+					}
 					cte := cl.config.ConnTracker.Wait(
 						ctx,
 						conntrack.Entry{Protocol: network, LocalAddr: s.Addr().String(), RemoteAddr: addr},

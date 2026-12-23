@@ -316,3 +316,65 @@ func TestParkPreservesUnverifiedRanges(t *testing.T) {
 		t.Fatal("scratch leak")
 	}
 }
+
+func TestWarmAndUpload(t *testing.T) {
+	s, h, d := fixture(t)
+	if err := s.Put(h, 0, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.drain(); err != nil {
+		t.Fatal(err)
+	}
+	s.items[h].set(0, 'C')
+	if err := os.Remove(s.path(h, 0)); err != nil {
+		t.Fatal(err)
+	}
+	b := &Block{Store: s, Hash: h, Size: MiB, Digest: sha1.Sum(d)}
+	buf := make([]byte, 16384)
+	b.Warm()
+	for i := 0; i < 20; i++ {
+		b.Warm()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		n, err, ready := b.TryUpload(buf, 1024)
+		if ready {
+			if err != nil || n != len(buf) || !bytes.Equal(buf, d[1024:1024+n]) {
+				t.Fatal(n, err)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("upload never became ready")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if s.Snapshot().Reads != 1 {
+		t.Fatal("duplicate reads")
+	}
+	s.Invalidate(h, 0)
+	if _, err, ready := b.TryUpload(buf, 0); !ready || !os.IsNotExist(err) {
+		t.Fatal("stale upload")
+	}
+}
+func TestUploadColdMissIsAsynchronous(t *testing.T) {
+	s, h, d := fixture(t)
+	if err := s.Put(h, 0, d); err != nil {
+		t.Fatal(err)
+	}
+	b := &Block{Store: s, Hash: h, Size: MiB, Digest: sha1.Sum(d)}
+	buf := make([]byte, 16384)
+	if _, _, ready := b.TryUpload(buf, 0); ready {
+		t.Fatal("synchronous disk access")
+	}
+	for i := 0; i < 1000; i++ {
+		if n, e, ok := b.TryUpload(buf, 0); ok {
+			if n != len(buf) || e != nil || !bytes.Equal(buf, d[:n]) {
+				t.Fatal(n, e)
+			}
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("no retry")
+}

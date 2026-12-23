@@ -145,3 +145,67 @@ func (p *Block) Forget() bool {
 }
 
 func (p *Block) Age() int64 { return p.access.Load() }
+
+// Warm queues verified cold pieces only. Foreground reads share this work
+// via singleflight and retain at least two of the four cold I/O lanes.
+func (p *Block) Warm() { p.prepare(true) }
+
+// TryUpload runs under the torrent client's mutex. Only return resident
+// bytes here. The peer writer retries after asynchronous verification.
+func (p *Block) TryUpload(dst []byte, off int64) (int, error, bool) {
+	if !p.TryRLock() {
+		return 0, nil, false
+	}
+	if p.verified && p.data != nil {
+		n, err := section(dst, p.data, off)
+		p.RUnlock()
+		return n, err, true
+	}
+	p.RUnlock()
+	b, err := p.prepare(false)
+	if err != nil {
+		return 0, err, true
+	}
+	if b == nil {
+		return 0, nil, false
+	}
+	n, err := section(dst, b, off)
+	return n, err, true
+}
+
+func (p *Block) prepare(warm bool) ([]byte, error) {
+	s := p.Store
+	key := s.path(p.Hash, p.Index)
+	s.Lock()
+	defer s.Unlock()
+	x := s.items[p.Hash]
+	if x == nil || x.Purge || p.Index >= len(x.Locations) || x.Locations[p.Index] == 0 {
+		return nil, os.ErrNotExist
+	}
+	if b := s.memory[key]; b != nil {
+		return b, nil
+	}
+	if warm && x.Locations[p.Index] != 'C' {
+		return nil, nil
+	}
+	if s.warming[key] || len(s.warming) >= 2 || (!warm && s.uploadBusy) {
+		return nil, nil
+	}
+	if !warm {
+		s.uploadBusy = true
+	}
+	s.warming[key] = true
+	go func() {
+		_, err := s.Read(p.Hash, p.Index, p.Digest)
+		s.Lock()
+		delete(s.warming, key)
+		if !warm {
+			s.uploadBusy = false
+		}
+		s.Unlock()
+		if !warm && err == io.ErrUnexpectedEOF {
+			s.Invalidate(p.Hash, p.Index)
+		}
+	}()
+	return nil, nil
+}
