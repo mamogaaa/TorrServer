@@ -34,6 +34,7 @@ def sample(state):
     parked = sum(bool(p.get('Parked')) for p in pieces.values())
     outside = pending.keys() - plan
     windows = [(r['Start'], r['End']) for r in active]
+    cancels = state.get('PeerCancels') or {}
     status = state.get('Torrent') or {}
     return {
         'epoch_ms': time.time_ns() // 1_000_000,
@@ -54,6 +55,14 @@ def sample(state):
         'connected': status.get('active_peers', 0),
         'useful_bytes': status.get('bytes_read_useful_data', 0),
         'retries': state.get('BlockRetries', 0),
+        'http_cancelled': state.get('HTTPCancelled', 0),
+        'http_sent_bytes': state.get('HTTPSentBytes', 0),
+        'http_discarded_bytes': state.get('HTTPDiscardedBytes', 0),
+        'peer_cancels': cancels.get('Requests', 0),
+        'peer_duplicate_cancels': cancels.get('DuplicateRequests', 0),
+        'late_blocks': cancels.get('LateBlocks', 0),
+        'late_bytes': cancels.get('LateBytes', 0),
+        'useful_late_bytes': cancels.get('UsefulLateBytes', 0),
     }
 
 

@@ -2,9 +2,20 @@ package state
 
 import (
 	"server/torr/state"
+
+	"github.com/anacrolix/torrent"
 )
 
+// HTTPStats counts single-range and full media responses for this cache.
+type HTTPStats struct {
+	HTTPCompleted, HTTPCancelled, HTTPTimeouts uint64
+	HTTPWriteErrors, HTTPReadErrors            uint64
+	HTTPSentBytes, HTTPDiscardedBytes          int64
+}
+
 type CacheState struct {
+	PeerCancels torrent.StreamCancelStats
+	HTTPStats
 	DHTLookups, DHTValues, DHTErrors uint64
 	DialIdleCredits                  uint64
 	DialQueue                        int
@@ -43,6 +54,7 @@ type ItemState struct {
 }
 
 type ReaderState struct {
+	ReadBytes                                             int64
 	Useful, Repeated                                      int64
 	Deficit                                               bool
 	ID, Group, Generation                                 uint64
@@ -59,9 +71,10 @@ type Demand struct {
 	Priority, Pending        int
 }
 type Event struct {
-	Offset, Sent, Repeated int64
-	At                     int64
-	ID                     uint64
-	Piece                  int
-	Reason                 string
+	ReadBytes, DiscardedBytes int64
+	Offset, Sent, Repeated    int64
+	At                        int64
+	ID                        uint64
+	Piece                     int
+	Reason                    string
 }

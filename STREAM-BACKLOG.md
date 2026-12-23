@@ -24,3 +24,18 @@ nothing about how many bytes the player actually needed.
   seek during a blocked read, a disconnect during transfer and two readers
   sharing one block. Compare time to the next frame, stalls and wasted
   traffic with a cold cache and with a repeated seek into cached data.
+
+## Implemented in hybrid.33 with Jellyfin plugin 1.3.10.0
+
+- [x] Release demand on context cancellation while waiting for a read or
+  write. Send CANCEL when the last demand disappears. Keep shared demand.
+- [x] Separate HTTP completion, cancellation, timeout, read and write errors,
+  writer bytes and discarded bytes from peer cancellation and late arrivals.
+- [x] Exercise disconnect before data and after a prefix, a surviving reader
+  and a return to the cached range with a controlled BitTorrent peer.
+- [x] Classify adjacent direct ranges and throttle detected Lavf scans.
+  Drop queued previews when their Jellyfin request is aborted.
+
+The open items above include end-device attribution beyond a proxy and
+proving subsequent reuse per cancelled block. Neither the HTTP writer nor
+the peer protocol supplies that attribution directly.

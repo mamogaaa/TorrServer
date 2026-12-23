@@ -16,6 +16,11 @@ import (
 
 func newPlanTestCache(t *testing.T) (*Cache, *torrent.Torrent) {
 	t.Helper()
+	return newPlanTestTorrent(t, testInfo(), MiB)
+}
+
+func newPlanTestTorrent(t *testing.T, info *metainfo.Info, capacity int64) (*Cache, *torrent.Torrent) {
+	t.Helper()
 	initTestSettings(t)
 	if !planEnabled || shadow {
 		t.Skip()
@@ -26,7 +31,7 @@ func newPlanTestCache(t *testing.T) (*Cache, *torrent.Torrent) {
 	}
 	hybrid.Default = store
 	t.Cleanup(func() { hybrid.Default = nil })
-	stor := NewStorage(1 << 20)
+	stor := NewStorage(capacity)
 
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DefaultStorage = stor
@@ -42,7 +47,7 @@ func newPlanTestCache(t *testing.T) (*Cache, *torrent.Torrent) {
 	}
 	t.Cleanup(func() { cl.Close() })
 
-	infoBytes, err := bencode.Marshal(testInfo())
+	infoBytes, err := bencode.Marshal(info)
 	if err != nil {
 		t.Fatal(err)
 	}

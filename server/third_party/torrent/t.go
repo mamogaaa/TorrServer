@@ -173,6 +173,7 @@ func (t *Torrent) CancelPieces(begin, end pieceIndex) {
 }
 
 func (t *Torrent) cancelPiecesLocked(begin, end pieceIndex) {
+	changed := false
 	for i := begin; i < end; i++ {
 		p := &t.pieces[i]
 		if p.priority == PiecePriorityNone {
@@ -180,6 +181,10 @@ func (t *Torrent) cancelPiecesLocked(begin, end pieceIndex) {
 		}
 		p.priority = PiecePriorityNone
 		t.updatePiecePriority(i)
+		changed = true
+	}
+	if changed {
+		t.cancelUnusedRequests()
 	}
 }
 

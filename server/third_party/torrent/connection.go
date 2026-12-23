@@ -82,7 +82,7 @@ type connection struct {
 	// latency, buffering, and implementation differences, we may receive
 	// chunks that are no longer in the set of requests actually want.
 	validReceiveChunks map[request]struct{}
-	lateReplies        map[request]time.Time
+	lateReplies        cancelledReplies
 	// Indexed by metadata piece, set to true if posted and pending a
 	// response.
 	metadataRequests []bool
@@ -576,8 +576,7 @@ func (cn *connection) fillWriteBuffer(msg func(pp.Message) bool) {
 		}
 		if len(cn.requests) != 0 {
 			for r := range cn.requests {
-				cn.deleteRequest(r)
-				// log.Printf("%p: cancelling request: %v", cn, r)
+				cn.cancelRequest(r, false)
 				if !msg(makeCancelMessage(r)) {
 					return
 				}
@@ -1207,8 +1206,11 @@ func (c *connection) mainReadLoop() (err error) {
 			c.updateRequests()
 			c.updateExpectingChunks()
 		case pp.Reject:
-			c.deleteRequest(newRequestFromMessage(&msg))
-			delete(c.validReceiveChunks, newRequestFromMessage(&msg))
+			req := newRequestFromMessage(&msg)
+			if !c.deleteRequest(req) {
+				c.lateReplies.take(req, time.Now())
+			}
+			delete(c.validReceiveChunks, req)
 		case pp.Unchoke:
 			c.PeerChoked = false
 			c.tickleWriter()
@@ -1370,13 +1372,15 @@ func (c *connection) receiveChunk(msg *pp.Message) error {
 		torrent.Add("chunks received while choked", 1)
 	}
 
-	if _, ok := c.validReceiveChunks[req]; !ok {
-		if until, ok := c.lateReplies[req]; ok && time.Now().Before(until) {
-			delete(c.lateReplies, req)
-			return nil
+	_, expected := c.validReceiveChunks[req]
+	late := !expected
+	if late {
+		if !c.lateReplies.take(req, time.Now()) {
+			torrent.Add("chunks received unexpected", 1)
+			return errors.New("received unexpected chunk")
 		}
-		torrent.Add("chunks received unexpected", 1)
-		return errors.New("received unexpected chunk")
+		t.stream.cancellations.LateBlocks++
+		t.stream.cancellations.LateBytes += uint64(len(msg.Piece))
 	}
 	delete(c.validReceiveChunks, req)
 
@@ -1395,7 +1399,7 @@ func (c *connection) receiveChunk(msg *pp.Message) error {
 	}
 
 	// Do we actually want this chunk?
-	if t.haveChunk(req) {
+	if t.haveChunk(req) || t.pieceQueuedForHash(int(req.Index)) || t.hashingPiece(int(req.Index)) {
 		torrent.Add("chunks received wasted", 1)
 		c.allStats(add(1, func(cs *ConnStats) *Count { return &cs.ChunksReadWasted }))
 		return nil
@@ -1426,7 +1430,7 @@ func (c *connection) receiveChunk(msg *pp.Message) error {
 
 	// Cancel pending requests for this chunk.
 	for c := range t.conns {
-		c.postCancel(req)
+		c.postCancel(req, true)
 	}
 
 	err := func() error {
@@ -1450,6 +1454,11 @@ func (c *connection) receiveChunk(msg *pp.Message) error {
 		// t.pendRequest(req)
 		// t.updatePieceCompletion(pieceIndex(msg.Index))
 		return nil
+	}
+
+	if late {
+		t.stream.cancellations.UsefulLateBlocks++
+		t.stream.cancellations.UsefulLateBytes += uint64(len(msg.Piece))
 	}
 
 	// It's important that the piece is potentially queued before we check if
@@ -1635,17 +1644,9 @@ func (c *connection) tickleWriter() {
 	c.writerCond.Broadcast()
 }
 
-func (c *connection) postCancel(r request) bool {
-	if !c.deleteRequest(r) {
+func (c *connection) postCancel(r request, duplicate bool) bool {
+	if !c.cancelRequest(r, duplicate) {
 		return false
-	}
-	// CANCEL can cross the reply in flight. If a rapid backward seek
-	// reissues the same block, tolerate one delayed duplicate.
-	if c.t.stream.priority != nil {
-		if len(c.lateReplies) >= 2048 || c.lateReplies == nil {
-			c.lateReplies = map[request]time.Time{}
-		}
-		c.lateReplies[r] = time.Now().Add(10 * time.Second)
 	}
 	c.Post(makeCancelMessage(r))
 	return true

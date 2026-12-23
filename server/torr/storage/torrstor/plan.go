@@ -1,7 +1,9 @@
 package torrstor
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -24,7 +26,11 @@ var shadow = os.Getenv("TS_STREAM_PLAN") == "shadow"
 const MiB = hybrid.MiB
 
 type flow struct {
+	http, finished                                           bool
+	outcome                                                  string
+	readBytes                                                int64
 	rangeStart, rangeEnd                                     int64 // optional bounded HTTP interval, in torrent coordinates
+	continuationEnd                                          int64 // optional file boundary for an adjacent playback range
 	id, group, generation                                    uint64
 	sid, kind                                                string
 	pos, fileEnd, sent, high, rate, hint, first, windowBytes int64
@@ -45,7 +51,8 @@ type playbackSpan struct {
 	until                time.Time
 }
 type streamPlanner struct {
-	playback []playbackSpan
+	httpStats state.HTTPStats
+	playback  []playbackSpan
 	sync.Mutex
 	flows        map[*flow]bool
 	generations  map[string]uint64
@@ -105,6 +112,13 @@ func (r *Reader) Hints(req *http.Request, kind string) {
 			f.explicit = true
 		}
 	}
+	// Only the caller tracking adjacent HTTP requests knows this is a
+	// continuation. Never widen a conditional, multipart or anonymous read.
+	if req.Method == http.MethodGet && kind == "playback" && f.sid != "" &&
+		f.rangeEnd != 0 && len(req.Header.Values("If-Range")) == 0 &&
+		len(q["contiguous"]) == 1 && q.Get("contiguous") == "1" {
+		f.continuationEnd = r.file.Offset() + r.file.Length()
+	}
 	if n, e := strconv.ParseInt(q.Get("bitrate_bps"), 10, 64); e == nil && n >= 64000 && n <= 1000000000 {
 		f.hint = n / 8
 		f.explicitRate = true
@@ -114,7 +128,7 @@ func (p *streamPlanner) event(f *flow, unit int64, reason string) {
 	if len(p.history) >= 64 {
 		p.history = p.history[1:]
 	}
-	p.history = append(p.history, state.Event{At: time.Now().UnixMilli(), ID: f.id, Piece: int(f.pos / unit), Reason: reason, Offset: f.pos, Sent: f.sent, Repeated: f.repeated})
+	p.history = append(p.history, state.Event{At: time.Now().UnixMilli(), ID: f.id, Piece: int(f.pos / unit), Reason: reason, Offset: f.pos, Sent: f.sent, Repeated: f.repeated, ReadBytes: f.readBytes})
 }
 func (f *flow) video() bool { return f.kind == "auto" || f.kind == "playback" || f.kind == "seek" }
 func (f *flow) active(now time.Time) bool {
@@ -125,7 +139,7 @@ func (r *Reader) beforeRead() {
 	p := &c.planner
 	p.Lock()
 	defer p.Unlock()
-	if f.closed {
+	if f.closed || r.cancelled() {
 		return
 	}
 	now := time.Now()
@@ -226,12 +240,17 @@ func abs64(v int64) int64 {
 	}
 	return v
 }
+func (r *Reader) cancelled() bool {
+	return r.ctx != nil && r.ctx.Err() != nil
+}
+
 func (r *Reader) afterRead(n int, err error) {
 	c, f := r.cache, r.flow
 	p := &c.planner
 	p.Lock()
 	defer p.Unlock()
-	if f.closed {
+	f.readBytes += int64(n)
+	if f.closed || r.cancelled() {
 		return
 	}
 	now := time.Now()
@@ -239,7 +258,7 @@ func (r *Reader) afterRead(n int, err error) {
 	f.pos += int64(n)
 	f.waiting = false
 	f.last = now
-	if f.sent == 0 && n > 0 {
+	if f.readBytes == int64(n) && n > 0 {
 		f.first = now.Sub(f.since).Milliseconds()
 		src := "swarm"
 		if f.fromCache {
@@ -247,12 +266,9 @@ func (r *Reader) afterRead(n int, err error) {
 		}
 		p.event(f, c.pieceLength, fmt.Sprintf("first byte %dms %s", f.first, src))
 	}
-	f.sent += int64(n)
-	unique := min(int64(n), max(0, f.pos-f.high))
-	f.windowBytes += unique
-	f.repeated += int64(n) - unique
-	f.high = max(f.high, f.pos)
-	f.confirmed += int64(n)
+	if f.http && err != nil && err != io.EOF {
+		f.outcome = "read error"
+	}
 	wait := now.Sub(f.startWait)
 	if wait > 20*time.Millisecond {
 		p.recent[p.observations%len(p.recent)] = wait.Milliseconds()
@@ -262,6 +278,23 @@ func (r *Reader) afterRead(n int, err error) {
 		f.sample = f.sample.Add(wait)
 		p.event(f, c.pieceLength, fmt.Sprintf("wait %dms", wait.Milliseconds()))
 	}
+	// The HTTP writer accounts for delivery once Write returns. Other
+	// consumers (including ReadFile) consume bytes directly on Read.
+	if !f.http {
+		f.sent += int64(n)
+		f.consume(int64(n), now)
+	}
+	if f.pos >= f.fileEnd || old/c.pieceLength != f.pos/c.pieceLength || err != nil || f.readBytes == int64(n) || !f.http && f.confirmed >= 512*1024 && f.confirmed-int64(n) < 512*1024 {
+		c.replan(now)
+	}
+}
+
+func (f *flow) consume(n int64, now time.Time) {
+	unique := min(n, max(0, f.pos-f.high))
+	f.windowBytes += unique
+	f.repeated += n - unique
+	f.high = max(f.high, f.pos)
+	f.confirmed += n
 	if dt := now.Sub(f.sample).Seconds(); dt >= .5 {
 		// Removing blocked time can turn an HTTP burst into an impossible
 		// rate sample. Bound it before both EWMAs, otherwise a single
@@ -280,24 +313,117 @@ func (r *Reader) afterRead(n int, err error) {
 		f.windowBytes = 0
 		f.sample = now
 	}
-	if f.pos >= f.fileEnd || old/c.pieceLength != f.pos/c.pieceLength || err != nil || f.sent == int64(n) || f.confirmed >= 512*1024 && f.confirmed-int64(n) < 512*1024 {
-		c.replan(now)
+}
+
+// TrackHTTP must be called before SetContext and the first read.
+func (r *Reader) TrackHTTP() {
+	if r.flow != nil {
+		r.flow.http = true
 	}
 }
+
+// HTTPWrite counts even a partial write in the wire totals. Interrupted
+// writes never feed the demand estimator or confirm a viewing session.
+func (r *Reader) HTTPWrite(n int, failed bool) {
+	f := r.flow
+	if f == nil {
+		return
+	}
+	p := &r.cache.planner
+	p.Lock()
+	defer p.Unlock()
+	f.sent += int64(n)
+	p.httpStats.HTTPSentBytes += int64(n)
+	if failed {
+		f.outcome = "write error"
+		r.detach()
+		return
+	}
+	if f.closed || f.stale || r.cancelled() || f.outcome != "" || n == 0 {
+		return
+	}
+	now := time.Now()
+	f.consume(int64(n), now)
+	threshold := min(512*1024, r.cache.pieceLength)
+	if f.confirmed >= threshold && f.confirmed-int64(n) < threshold {
+		r.cache.replan(now)
+	}
+}
+
+// HTTPFinish runs on the handler goroutine after ServeContent returns.
+func (r *Reader) HTTPFinish(complete bool) {
+	if f := r.flow; f != nil {
+		p := &r.cache.planner
+		p.Lock()
+		defer p.Unlock()
+		if f.outcome == "" && !r.cancelled() {
+			f.outcome = "complete"
+			if !complete {
+				f.outcome = "read error"
+			}
+		}
+	}
+}
+
+// Called under planner.Lock. This must not Close the underlying reader:
+// a Read or a Write may still be in progress on the serving goroutine.
+func (r *Reader) detach() {
+	f, c := r.flow, r.cache
+	if f.closed {
+		return
+	}
+	f.closed = true
+	p := &c.planner
+	if p.flows[f] {
+		delete(p.flows, f)
+		if !shadow {
+			hybrid.Default.StreamBudget(f.session, false, 0)
+		}
+		c.replan(time.Now())
+	}
+}
+
 func (r *Reader) unplan() {
 	c, f := r.cache, r.flow
 	p := &c.planner
 	p.Lock()
 	defer p.Unlock()
-	f.closed = true
-	if p.flows[f] {
-		delete(p.flows, f)
-		reason := "closed"
-		if r.ctx != nil && r.ctx.Err() != nil {
-			reason = "cancelled"
+	if f.finished {
+		return
+	}
+	f.finished = true
+	r.detach()
+	reason := "closed"
+	if f.outcome != "" {
+		reason = f.outcome
+	}
+	if r.cancelled() && reason != "complete" {
+		reason = "cancelled"
+		if r.ctx.Err() == context.DeadlineExceeded {
+			reason = "timeout"
 		}
+	}
+	var discarded int64
+	if f.http && reason != "closed" {
+		stats := &p.httpStats
+		switch reason {
+		case "complete":
+			stats.HTTPCompleted++
+		case "cancelled":
+			stats.HTTPCancelled++
+		case "timeout":
+			stats.HTTPTimeouts++
+		case "write error":
+			stats.HTTPWriteErrors++
+		case "read error":
+			stats.HTTPReadErrors++
+		}
+		discarded = max(0, f.readBytes-f.sent)
+		stats.HTTPDiscardedBytes += discarded
+	}
+	if f.http || !f.last.IsZero() {
 		p.event(f, c.pieceLength, reason)
-		c.replan(time.Now())
+		p.history[len(p.history)-1].DiscardedBytes = discarded
 	}
 }
 func (c *Cache) watchStreams(t *torrent.Torrent) {
@@ -326,6 +452,7 @@ func (c *Cache) streamState(s *state.CacheState) {
 		s.Strategy = "shadow"
 	}
 	s.Readers = append([]*state.ReaderState{}, p.rows...)
+	s.HTTPStats = p.httpStats
 	s.Events = append([]state.Event{}, p.history...)
 	s.Plan = map[int]state.Demand{}
 	if c.torrent == nil {
@@ -425,7 +552,15 @@ func (c *Cache) replan(now time.Time) {
 		} else if !f.video() {
 			mode = "technical"
 		}
-		remain := f.fileEnd - f.pos
+		// A confirmed series of small ranges can cross the response boundary
+		// only in the planner. Keep fileEnd intact so completing this response
+		// immediately drops the window, even before Close.
+		planEnd := f.fileEnd
+		continuing := active && pref && f.continuationEnd != 0 && f.fileEnd == f.rangeEnd
+		if continuing {
+			planEnd = f.continuationEnd
+		}
+		remain := planEnd - f.pos
 		var buffered int64
 		for k := i; k < len(c.blocks) && k < i+128 && buffered < remain; k++ {
 			if !c.blocks[k].Completion().Complete {
@@ -452,7 +587,11 @@ func (c *Cache) replan(now time.Time) {
 		groups := max(1, len(counts))
 		share := min(budget, c.capacity/2) / int64(groups*max(1, counts[f.group]))
 		window := int64(1)
-		if active && pref {
+		if continuing {
+			// A short range may already be on SSD. Start immediately, but
+			// never acquire the wide spare-bandwidth window on this hint.
+			window = min(share, 32*MiB, 3*f.rate)
+		} else if active && pref {
 			// A fresh HTTP range may just be a header or index. Admit only its head.
 			if f.confirmed >= min(512*1024, unit) {
 				// Keep a time-based near window even below target rate. Two
@@ -479,12 +618,12 @@ func (c *Cache) replan(now time.Time) {
 		if !active && !f.waiting && (f.stale || f.video() || now.Sub(f.last) > 250*time.Millisecond) {
 			end = i
 		}
-		if active && pref && !shadow && f.confirmed >= min(unit, 512*1024) {
+		if active && pref && !shadow && (continuing || f.confirmed >= min(unit, 512*1024)) {
 			for j := i + 1; j < end && j <= i+3 && int64(j-i)*unit <= 16*MiB; j++ {
 				c.blocks[j].Warm()
 			}
 		}
-		row := &state.ReaderState{Useful: f.useful, Repeated: f.repeated, Deficit: deficit && active, Start: i, Reader: i, End: end, ID: f.id, Group: f.group, Generation: f.generation, Intent: f.kind, Mode: mode, Offset: f.pos, Rate: f.rate, Sent: f.sent, FirstMS: f.first, BufferMS: buffered * 1000 / f.rate, Window: max(0, min(f.fileEnd, int64(end)*unit)-f.pos)}
+		row := &state.ReaderState{Useful: f.useful, Repeated: f.repeated, Deficit: deficit && active, Start: i, Reader: i, End: end, ID: f.id, Group: f.group, Generation: f.generation, Intent: f.kind, Mode: mode, Offset: f.pos, Rate: f.rate, ReadBytes: f.readBytes, Sent: f.sent, FirstMS: f.first, BufferMS: buffered * 1000 / f.rate, Window: max(0, min(planEnd, int64(end)*unit)-f.pos)}
 		if f.waiting {
 			row.WaitMS = max(0, now.Sub(f.startWait).Milliseconds())
 		}
@@ -629,13 +768,13 @@ func (p *streamPlanner) delivered(f *flow, fileStart, end, n, threshold int64, n
 // Called once on threshold crossing, or after a short successful response.
 // Do not use the backend read counter, which also includes MIME probes.
 func (r *Reader) ConfirmDelivery(n, threshold int64) bool {
-	if r.probe || n <= 0 {
+	if r.probe || n <= 0 || r.cancelled() {
 		return false
 	}
 	if r.flow != nil {
 		p := &r.cache.planner
 		p.Lock()
-		ok := p.delivered(r.flow, r.file.Offset(), r.flow.pos, n, threshold, time.Now())
+		ok := !r.cancelled() && r.flow.outcome == "" && p.delivered(r.flow, r.file.Offset(), r.flow.pos, n, threshold, time.Now())
 		p.Unlock()
 		if !ok {
 			return false

@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -29,37 +31,65 @@ var requestSequence uint64
 // range and multipart framing must never mark a file as played.
 type playbackWriter struct {
 	http.ResponseWriter
-	threshold, sent int64
-	eligible        bool
-	confirm         func(int64, int64) bool
-	viewed          func()
+	ctx                       context.Context
+	threshold, sent, expected int64
+	eligible, failed          bool
+	record                    func(int, bool)
+	report                    func(bool)
+	confirm                   func(int64, int64) bool
+	viewed                    func()
 }
 
 func (w *playbackWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *playbackWriter) WriteHeader(code int) {
 	w.eligible = (code == http.StatusOK || code == http.StatusPartialContent) && !strings.HasPrefix(strings.ToLower(w.Header().Get("Content-Type")), "multipart/")
+	if n, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64); err == nil {
+		w.expected = n
+	}
 	w.ResponseWriter.WriteHeader(code)
 }
 func (w *playbackWriter) Write(p []byte) (int, error) {
+	if w.ctx != nil && w.ctx.Err() != nil {
+		return 0, w.ctx.Err()
+	}
 	n, err := w.ResponseWriter.Write(p)
-	if w.eligible && w.confirm != nil {
-		if err != nil || n != len(p) {
-			w.eligible = false
-			return n, err
+	if w.eligible {
+		if n != len(p) && err == nil {
+			err = io.ErrShortWrite
+		}
+		w.failed = w.failed || err != nil
+		if w.record != nil {
+			w.record(n, w.failed)
 		}
 		w.sent += int64(n)
-		if w.sent >= w.threshold {
-			w.finish()
+		if !w.failed && w.sent >= w.threshold {
+			w.confirmOnce()
 		}
 	}
 	return n, err
 }
-func (w *playbackWriter) finish() {
-	if w.eligible && w.confirm != nil && w.sent > 0 {
+
+func (w *playbackWriter) confirmOnce() {
+	if w.confirm != nil && (w.ctx == nil || w.ctx.Err() == nil) {
 		if w.confirm(w.sent, w.threshold) {
 			w.viewed()
 		}
 		w.confirm = nil
+	}
+}
+
+func (w *playbackWriter) finish() {
+	if !w.eligible {
+		return
+	}
+	// ServeContent doesn't return the error from io.CopyN. Only a
+	// complete short response may contribute to an adjacent range.
+	complete := !w.failed && (w.ctx == nil || w.ctx.Err() == nil) && (w.expected == 0 || w.sent == w.expected)
+	if complete && w.sent > 0 {
+		w.confirmOnce()
+	}
+	if w.report != nil {
+		w.report(complete)
 	}
 }
 
@@ -121,8 +151,6 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 		http.Error(resp, err.Error(), http.StatusServiceUnavailable)
 		return err
 	}
-	// Ensure reader is always closed
-	defer t.CloseReader(reader)
 	kind := req.URL.Query().Get("intent")
 	if kind == "" {
 		kind = req.Header.Get("X-Torr-Intent")
@@ -137,14 +165,20 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 	}
 	reader.Hints(req, kind)
 	probe := kind != "playback" && kind != "seek" && kind != "auto"
-	defer reader.Classify(probe)()
 	if kind == "lookup" || kind == "probe" || kind == "preview" {
 		ctx, cancel := context.WithTimeout(req.Context(), 45*time.Second)
 		defer cancel()
 		req = req.WithContext(ctx)
 	}
+	// Close and account for a completed response before cancelling the
+	// handler-owned timeout. Otherwise every preview looks cancelled.
+	defer t.CloseReader(reader)
+	defer reader.Classify(probe)()
 	// A read waiting for data must end when the client goes away (players drop the
 	// connection on every seek), otherwise the reader outlives the request
+	if req.Method == http.MethodGet {
+		reader.TrackHTTP()
+	}
 	reader.SetContext(req.Context())
 
 	if sets.BTsets.ResponsiveMode {
@@ -162,16 +196,20 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 		}
 	}
 
-	if !probe {
-		hash := t.Hash().HexString()
-		w := &playbackWriter{ResponseWriter: resp, threshold: min(file.Length(), 512<<10), confirm: reader.ConfirmDelivery, viewed: func() {
-			for _, v := range sets.ListViewed(hash) {
-				if v.FileIndex == fileID {
-					return
+	if req.Method == http.MethodGet {
+		w := &playbackWriter{ResponseWriter: resp, ctx: req.Context(), threshold: min(file.Length(), 512<<10), record: reader.HTTPWrite, report: reader.HTTPFinish}
+		if !probe {
+			hash := t.Hash().HexString()
+			w.confirm = reader.ConfirmDelivery
+			w.viewed = func() {
+				for _, v := range sets.ListViewed(hash) {
+					if v.FileIndex == fileID {
+						return
+					}
 				}
+				sets.SetViewed(&sets.Viewed{Hash: hash, FileIndex: fileID})
 			}
-			sets.SetViewed(&sets.Viewed{Hash: hash, FileIndex: fileID})
-		}}
+		}
 		resp = w
 		defer w.finish()
 	}

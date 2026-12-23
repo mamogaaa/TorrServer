@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 
+import ReadEvents from './ReadEvents'
+
 const mib = v => ((v || 0) / 1048576).toFixed(1)
 const sec = v => ((v || 0) / 1000).toFixed(2)
 const hue = r => (r.Mode === 'stale' || r.Mode === 'idle' ? '#8895a4' : r.Mode === 'technical' ? '#9253c7' : '#db2554')
@@ -242,16 +244,14 @@ export default function FullMap({ cache, ru, colors, kind, describe, focus, jump
           ? '1 фон · 2 дальний · 3 предзагрузка · 4 ближайший · 5 срочный'
           : '1 background · 2 spare · 3 read ahead · 4 next · 5 now'}
       </div>
-      <details>
-        <summary>{ru ? 'События чтения' : 'Read events'}</summary>
-        <div style={{ maxHeight: 165, overflow: 'auto' }}>
-          {[...(cache.Events || [])].reverse().map(e => (
-            <div key={`${e.ID}-${e.At}-${e.Offset}-${e.Reason}`}>
-              {new Date(e.At).toLocaleTimeString()} · R{e.ID} · #{e.Piece + 1} · {e.Reason} · {mib(e.Sent)} MiB
-            </div>
-          ))}
-        </div>
-      </details>
+      <ReadEvents
+        cache={cache}
+        ru={ru}
+        onJump={piece => {
+          hold(true)
+          jump(Math.max(0, Math.min(count - 1, piece)))
+        }}
+      />
     </>
   )
 }

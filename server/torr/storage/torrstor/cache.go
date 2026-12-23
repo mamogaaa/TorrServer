@@ -283,6 +283,9 @@ func (c *Cache) GetState() *state.CacheState {
 
 	if planEnabled && c.blocks != nil {
 		c.streamState(cState)
+		if c.torrent != nil {
+			cState.PeerCancels = c.torrent.StreamCancellations()
+		}
 		readersState = cState.Readers
 	} else {
 		for _, r := range c.readersSnapshot() {

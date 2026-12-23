@@ -242,3 +242,26 @@ block. The second advertises the same piece after a controlled delay.
 Each of four seeks must recover the exact byte range with one accelerated
 request. The final probe must wait for the ordinary duplicate timeout.
 Evict the private fixture between runs.
+
+## Short HTTP ranges and disconnects (hybrid.33)
+
+Use `contiguous=1` on a single bounded playback GET with a SID only after
+observing adjacent requests. The scheduler may read ahead across that
+range by up to three seconds, capped at 32 MiB and the reader's share.
+The HTTP response still stops at the requested byte. Completion or
+disconnect drops the window. Conditional, multipart and preview requests
+cannot enable this hint. The Jellyfin 1.3.10.0 plugin distinguishes a
+TomoTV sequence from a burst of open-ended Lavf image reads.
+
+A cancelled request drops its own demand even while its writer is blocked.
+Peer CANCELs are queued only for obsolete blocks or duplicate requests.
+The full map shows read events and cumulative HTTP and peer counters.
+HTTPSentBytes measures data accepted by the HTTP writer. A proxy may have
+buffered it. PeerCancels.Bytes is the size of requests cancelled on the
+wire, not bandwidth saved. UsefulLateBytes counts missing blocks accepted
+for storage before final piece verification. Late attribution covers at
+most 2048 cancellations per peer for 30 seconds. When the same block is
+requested again from the same peer, the first reply satisfies live demand.
+
+Run `python3 tools/stream_cancel.py --help` for the isolated peer fixture.
+Test on a dedicated QA instance without any production viewers.

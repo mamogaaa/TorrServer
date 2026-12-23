@@ -16,6 +16,7 @@ type StreamLane struct {
 	Pieces   []int // sorted by deadline, unique across lanes
 }
 type streamPlan struct {
+	cancellations                          StreamCancelStats
 	idleDials                              uint64
 	discovery                              streamDiscovery
 	dialUntil                              time.Time
@@ -66,7 +67,7 @@ func (t *Torrent) SetStreamPlan(prio map[int]int, lanes []StreamLane, owners map
 		if prio[i] != v {
 			t.updatePiecePriority(i)
 		}
-		if v > prio[i] && prio[i] <= 1 {
+		if v > 0 && prio[i] == 0 {
 			cancel = true
 		}
 	}
@@ -86,15 +87,7 @@ func (t *Torrent) SetStreamPlan(prio map[int]int, lanes []StreamLane, owners map
 		}
 	}
 	if cancel {
-		for c := range t.conns {
-			for r := range c.requests {
-				i := int(r.Index)
-				if old[i] > prio[i] && prio[i] <= 1 && (t.piecePriority(i) == PiecePriorityNone || prio[i] == 1 && t.piecePriority(i) == PiecePriorityNormal) {
-					c.postCancel(r)
-				}
-			}
-			c.tickleWriter()
-		}
+		t.cancelUnusedRequests()
 	}
 }
 

@@ -26,6 +26,7 @@ type Reader struct {
 	// ctx is the lifetime of whoever consumes the data (an HTTP request, ReadFile).
 	// Set once by SetContext before the first Read.
 	ctx       context.Context
+	stopWatch func()
 	Session   *hybrid.Session
 	probe     bool
 	nextCheck time.Time
@@ -160,6 +161,24 @@ func (r *Reader) SetContext(ctx context.Context) {
 		ctx, r.flow.cancel = context.WithCancel(ctx)
 	}
 	r.ctx = ctx
+	if r.flow != nil && ctx.Done() != nil {
+		// ReadContext wakes a blocked torrent read, but the handler may
+		// be blocked writing to the client instead. Only withdraw demand
+		// here. The handler retains ownership of the reader and writer.
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(done)
+			p := &r.cache.planner
+			p.Lock()
+			defer p.Unlock()
+			r.detach()
+		})
+		r.stopWatch = sync.OnceFunc(func() {
+			if !stop() {
+				<-done
+			}
+		})
+	}
 }
 
 func (r *Reader) readBackend(p []byte) (int, error) {
@@ -191,6 +210,9 @@ func (r *Reader) Close() {
 	// file reader close in gotorrent
 	// this struct close in cache
 	if r.flow != nil {
+		if r.stopWatch != nil {
+			r.stopWatch()
+		}
 		r.unplan()
 		if r.flow.cancel != nil {
 			r.flow.cancel()
