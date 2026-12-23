@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"server/hybrid"
 	"sync"
 	"time"
@@ -140,6 +141,7 @@ func (bt *BTServer) configure() {
 		bt.config.UploadRateLimiter = utils.Limit(settings.BTsets.UploadRateLimit * 1024)
 	}
 	if hybrid.Default != nil {
+		bt.config.StreamDials = os.Getenv("TS_STREAM_PLAN") != "legacy" && os.Getenv("TS_STREAM_PLAN") != "shadow"
 		bt.config.Seed = !bt.config.NoUpload
 		bt.config.UploadRateLimiter = uploadLimiter(settings.BTsets.UploadRateLimit)
 	}

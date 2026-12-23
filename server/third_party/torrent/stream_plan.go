@@ -1,5 +1,7 @@
 package torrent
 
+import "time"
+
 // NewManagedReader leaves scheduling to SetStreamPlan. Unlike NewReader it
 // never creates implicit Now demand during HTTP ServeContent's size seeks.
 func (f *File) NewManagedReader() Reader {
@@ -11,13 +13,15 @@ type StreamLane struct {
 	Pieces []int // sorted by deadline, unique across lanes
 }
 type streamPlan struct {
-	offsets  map[int]int64
-	owners   map[int]uint64
-	bytes    map[uint64]int64
-	priority map[int]int
-	lanes    []StreamLane
-	turn     uint64
-	credit   map[uint64]int
+	dialUntil          time.Time
+	attempts, lastDial uint64
+	offsets            map[int]int64
+	owners             map[int]uint64
+	bytes              map[uint64]int64
+	priority           map[int]int
+	lanes              []StreamLane
+	turn               uint64
+	credit             map[uint64]int
 }
 
 // SetStreamPlan takes ownership of immutable inputs. Explicit DownloadPieces
@@ -27,6 +31,9 @@ func (t *Torrent) SetStreamPlan(prio map[int]int, lanes []StreamLane, owners map
 	defer t.cl.unlock()
 	if t.closed.IsSet() {
 		return
+	}
+	if len(lanes) > 0 {
+		t.stream.dialUntil = time.Now().Add(4 * time.Second)
 	}
 	old := t.stream.priority
 	t.stream.owners = owners

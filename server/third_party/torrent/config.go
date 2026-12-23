@@ -115,6 +115,7 @@ type ClientConfig struct {
 	// Minimum peer dial timeout to use (even if we have lots of peers).
 	MinDialTimeout             time.Duration
 	EstablishedConnsPerTorrent int
+	StreamDials                bool
 	HalfOpenConnsPerTorrent    int
 	TotalHalfOpenConns         int
 	// Maximum number of peer addresses in reserve.

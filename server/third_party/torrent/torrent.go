@@ -1776,7 +1776,11 @@ func (t *Torrent) initiateConn(peer Peer) {
 	}
 	t.cl.numHalfOpen++
 	t.halfOpen[addr.String()] = peer
-	go t.cl.outgoingConnection(t, addr, peer.Source)
+	if t.cl.config.StreamDials {
+		t.cl.enqueueDial(dialJob{t, addr, peer.Source})
+	} else {
+		go t.cl.outgoingConnection(t, addr, peer.Source)
+	}
 }
 
 func (t *Torrent) AddClientPeer(cl *Client) {

@@ -71,6 +71,7 @@ type Client struct {
 	torrents          map[InfoHash]*Torrent
 
 	acceptLimiter   map[ipStr]int
+	streamDials     streamDialer
 	dialRateLimiter *rate.Limiter
 	numHalfOpen     int
 	upnpMappings    []*upnpMapping
@@ -741,7 +742,9 @@ func (cl *Client) establishOutgoingConn(t *Torrent, addr IpPort) (c *connection,
 // Called to dial out and run a connection. The addr we're given is already
 // considered half-open.
 func (cl *Client) outgoingConnection(t *Torrent, addr IpPort, ps peerSource) {
-	cl.dialRateLimiter.Wait(context.Background())
+	if !cl.config.StreamDials {
+		cl.dialRateLimiter.Wait(context.Background())
+	}
 	c, err := cl.establishOutgoingConn(t, addr)
 	cl.lock()
 	defer cl.unlock()

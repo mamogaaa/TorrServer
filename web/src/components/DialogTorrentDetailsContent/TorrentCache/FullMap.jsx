@@ -159,6 +159,12 @@ export default function FullMap({ cache, ru, colors, kind, describe, focus, jump
       </div>
       <div className='line'>
         <b>{cache.Strategy}</b>
+        {cache.Torrent && (
+          <span>
+            {ru ? 'Пиры' : 'Peers'} {cache.Torrent.active_peers || 0} · {ru ? 'ждут подключения' : 'waiting to dial'}{' '}
+            {cache.DialQueue || 0} · {ru ? 'попыток' : 'attempts'} {cache.DialAttempts || 0}
+          </span>
+        )}
         <span>
           {ru ? 'В полёте' : 'In flight'} {Object.keys(Pending).length} ▢ /{' '}
           {Object.values(Pending).reduce((a, b) => a + b, 0)} {ru ? 'запросов' : 'requests'}

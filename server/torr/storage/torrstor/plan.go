@@ -32,7 +32,7 @@ type flow struct {
 	session                                                  *hybrid.Session
 	confirmed, repeated, useful, lastBytes                   int64
 	lastSample                                               time.Time
-	fromCache                                                bool
+	fromCache, explicitRate                                  bool
 	cancel                                                   func()
 }
 type streamPlanner struct {
@@ -72,6 +72,7 @@ func (r *Reader) Hints(req *http.Request, kind string) {
 	}
 	if n, e := strconv.ParseInt(q.Get("bitrate_bps"), 10, 64); e == nil && n >= 64000 && n <= 1000000000 {
 		f.hint = n / 8
+		f.explicitRate = true
 	}
 }
 func (p *streamPlanner) event(f *flow, unit int64, reason string) {
@@ -223,6 +224,9 @@ func (r *Reader) afterRead(n int, err error) {
 		f.fast += (instant - f.fast) * (1 - math.Exp(-dt/2.5))
 		f.slow += (instant - f.slow) * (1 - math.Exp(-dt/18))
 		f.rate = max(65536, min(f.hint*4, int64(.75*f.slow+.25*f.fast)))
+		if f.explicitRate {
+			f.rate = max(f.rate, f.hint)
+		}
 		f.windowBytes = 0
 		f.sample = now
 	}
@@ -277,6 +281,7 @@ func (c *Cache) streamState(s *state.CacheState) {
 	if c.torrent == nil {
 		return
 	}
+	s.DialQueue, s.DialAttempts = c.torrent.StreamDials()
 	pending := c.torrent.StreamPending()
 	s.Pending = pending
 	for i, d := range p.plan {
