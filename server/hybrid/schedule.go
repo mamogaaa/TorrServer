@@ -21,6 +21,7 @@ type View struct {
 	Readers, Probes                int
 }
 type Stats struct {
+	PressureStats
 	DefaultPolicy                                                      Policy
 	HostGuard, HostPaused                                              bool
 	Enabled, Online, Critical, Limited                                 bool
@@ -35,6 +36,7 @@ func (s *Store) Snapshot() Stats {
 	s.Lock()
 	defer s.Unlock()
 	z := Stats{Enabled: true, DefaultPolicy: defaultPolicy(), Online: s.online && time.Since(s.heartbeat) < 10*time.Second, HotMax: s.hotMax, ColdMax: s.coldMax, Hits: s.hits, Misses: s.misses, Writes: s.writes, Reads: s.reads, Evictions: s.evictions, Items: map[string]View{}}
+	z.PressureStats = s.pressure
 	z.HostGuard = s.hostGuard
 	z.HostPaused = s.hostGuard && (s.hostPaused || !z.Online)
 	z.Critical, z.Limited = s.mode()

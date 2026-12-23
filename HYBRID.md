@@ -139,3 +139,19 @@ verified writes to cold storage and saved policies remain available.
 GET /hybrid exposes HostGuard and HostPaused. This does not impose disk limits
 on foreground streams, temporary files written by players, or other services.
 The default without the environment variable is unchanged.
+
+While the guard pauses background work, verified playback pieces can bypass
+the SSD payload files. The first 16 MiB of the torrent, its final piece, and
+pieces over 32 MiB retain the normal SSD path. The cold writer groups up to
+32 MiB per file sync. Pending data stays readable from the block until the
+write commits. It is not crash-durable before sync and index persistence.
+The existing cold-only location format is retained for downgrade compatibility.
+
+At most 128 pieces and 128 MiB may be queued, including in-flight writes.
+An unavailable volume, full queue, unsuccessful write, or queue delay over
+three seconds sends new spills through the normal SSD path. An in-flight
+batch keeps its buffers until I/O returns. No concurrent retry writes to the
+same cold file. The 64 MiB verified read cache also serves recent direct writes.
+GET /hybrid reports PressurePending (current bytes), PressureBytes (committed
+bytes), PressureBatches (successful syncs) and PressureFallback (bytes routed
+back to the SSD path). Cumulative counters reset when the process restarts.

@@ -122,7 +122,7 @@ func (p *Block) Spill() {
 	data := p.data
 	p.Unlock()
 	go func() {
-		e := p.Store.Put(p.Hash, p.Index, data)
+		e := p.Store.putVerified(p.Hash, p.Index, data, p.Digest)
 		p.Lock()
 		defer p.Unlock()
 		p.saving = false

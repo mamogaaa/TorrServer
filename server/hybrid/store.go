@@ -45,6 +45,8 @@ type Item struct {
 	hot, cold, cached int64
 }
 type Store struct {
+	pending               []*coldWrite
+	pressure              PressureStats
 	drainCursor           string
 	hostGuard, hostPaused bool
 	checkHostAt           time.Time
@@ -249,9 +251,12 @@ func (s *Store) Has(h string, i int) bool {
 	return x != nil && !x.Purge && i < len(x.Locations) && x.Locations[i] != 0
 }
 func (s *Store) Put(h string, i int, data []byte) error {
+	return s.putHot(h, i, data, nil, 0)
+}
+func (s *Store) putHot(h string, i int, data []byte, expected *Item, epoch uint64) error {
 	s.Lock()
 	x := s.items[h]
-	if x == nil || x.Purge || i >= len(x.Locations) || int64(len(data)) != x.size(i) {
+	if x == nil || x.Purge || (expected != nil && (expected != x || epoch != x.epoch)) || i < 0 || i >= len(x.Locations) || int64(len(data)) != x.size(i) {
 		s.Unlock()
 		return errors.New("invalid piece")
 	}
@@ -259,6 +264,7 @@ func (s *Store) Put(h string, i int, data []byte) error {
 		s.Unlock()
 		return nil
 	}
+	epoch = x.epoch
 	hot, _ := s.usage()
 	if hot+s.reserved+int64(len(data)) > s.hotMax || x.readers == 0 && hot+s.reserved >= s.hotMax*3/4 {
 		s.Unlock()
@@ -276,7 +282,7 @@ func (s *Store) Put(h string, i int, data []byte) error {
 	}
 	s.Lock()
 	defer s.Unlock()
-	if s.items[h] != x || x.Purge {
+	if s.items[h] != x || x.Purge || x.epoch != epoch {
 		return errors.New("evicted")
 	}
 	x.set(i, 'H')
@@ -317,6 +323,8 @@ func (s *Store) Read(h string, i int, want metainfo.Hash) ([]byte, error) {
 		}
 		if (int64(len(b)) != n || sha1.Sum(b) != want) && loc != 'H' {
 			ch := make(chan []byte, 1)
+			timer := time.NewTimer(3 * time.Second)
+			defer timer.Stop()
 			select {
 			case s.lanes <- struct{}{}:
 				go func() {
@@ -334,12 +342,12 @@ func (s *Store) Read(h string, i int, want metainfo.Hash) ([]byte, error) {
 					}
 					ch <- d
 				}()
-			default:
+			case <-timer.C:
 				return nil, errors.New("cold queue busy")
 			}
 			select {
 			case b = <-ch:
-			case <-time.After(3 * time.Second):
+			case <-timer.C:
 				return nil, errors.New("cold read timeout")
 			}
 		}
@@ -354,15 +362,7 @@ func (s *Store) Read(h string, i int, want metainfo.Hash) ([]byte, error) {
 			return nil, os.ErrNotExist
 		}
 		s.reads++
-		for s.memorySize+len(b) > 64*MiB && len(s.fifo) > 0 {
-			oldest := s.fifo[0]
-			s.fifo = s.fifo[1:]
-			s.memorySize -= len(s.memory[oldest])
-			delete(s.memory, oldest)
-		}
-		s.fifo = append(s.fifo, key)
-		s.memory[key] = b
-		s.memorySize += len(b)
+		s.rememberLocked(key, b)
 		return b, nil
 	})
 	if e != nil {
@@ -475,6 +475,9 @@ func (s *Store) drain() error {
 			s.wake()
 			return nil
 		}
+	}
+	if len(s.pending) > 0 {
+		return s.drainPending(cold)
 	}
 	if hot > s.hotMax/2 {
 		var unlink []string
@@ -596,4 +599,19 @@ func (s *Store) PieceLayout(h string) (int64, int64, []byte) {
 		return x.Total, x.Unit, append([]byte(nil), x.Locations...)
 	}
 	return 0, 0, nil
+}
+
+func (s *Store) rememberLocked(key string, b []byte) {
+	if s.memory[key] != nil || len(b) > 64*MiB {
+		return
+	}
+	for s.memorySize+len(b) > 64*MiB && len(s.fifo) > 0 {
+		oldest := s.fifo[0]
+		s.fifo = s.fifo[1:]
+		s.memorySize -= len(s.memory[oldest])
+		delete(s.memory, oldest)
+	}
+	s.fifo = append(s.fifo, key)
+	s.memory[key] = b
+	s.memorySize += len(b)
 }
