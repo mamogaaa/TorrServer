@@ -15,6 +15,7 @@ type StreamLane struct {
 type streamPlan struct {
 	dialUntil                   time.Time
 	attempts, lastDial, retries uint64
+	rotations                   uint64
 	offsets                     map[int]int64
 	owners                      map[int]uint64
 	bytes                       map[uint64]int64

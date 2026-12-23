@@ -284,7 +284,7 @@ func (c *Cache) streamState(s *state.CacheState) {
 	if c.torrent == nil {
 		return
 	}
-	s.DialQueue, s.DialAttempts = c.torrent.StreamDials()
+	s.DialQueue, s.DialAttempts, s.DialRotations = c.torrent.StreamDials()
 	s.BlockRetries = c.torrent.StreamRetries()
 	pending := c.torrent.StreamPending()
 	s.Pending = pending

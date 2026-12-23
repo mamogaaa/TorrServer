@@ -101,3 +101,14 @@ external swarm. Run with Python 3.9+ with assertions enabled.
   In a separate cold run, add `--fair` to replace decoding with two
   simultaneous reads at 21 and 78 GiB. This checks every delivered byte,
   caps the shared source at 3 MiB/s and verifies a 40–60% share over 30 s.
+
+## Cold discovery with a full dial queue
+
+In deadline mode, a stalled transport dial rechecks the torrent at the
+configured minimum timeout (3 s by default), then once a second. It yields
+its slot only if a stream lane exists, fewer than four peers are connected,
+all per-torrent slots are occupied and another peer is waiting. The client
+still applies its ordinary connection limit and dial rate. Established
+connections and handshakes keep their normal deadlines. A sparse swarm
+without alternatives keeps the full transport timeout. The passive cache
+snapshot includes `DialAttempts`, `DialQueue` and `DialRotations`.

@@ -570,7 +570,7 @@ func (cl *Client) dopplegangerAddr(addr string) bool {
 }
 
 // Returns a connection over UTP or TCP, whichever is first to connect.
-func (cl *Client) dialFirst(ctx context.Context, addr string) dialResult {
+func (cl *Client) dialFirst(ctx context.Context, addr string, t *Torrent) (dialResult, bool) {
 	ctx, cancel := context.WithCancel(ctx)
 	// As soon as we return one connection, cancel the others.
 	defer cancel()
@@ -639,11 +639,29 @@ func (cl *Client) dialFirst(ctx context.Context, addr string) dialResult {
 		})
 	}()
 	var res dialResult
-	// Wait for a successful connection.
+	// Recheck pressure at the minimum timeout. Peers and playback demand
+	// can arrive after this dial started. Never shorten the handshake.
+	rotated := false
 	func() {
 		defer perf.ScopeTimer()()
-		for ; left > 0 && res.Conn == nil; left-- {
-			res = <-resCh
+		var check <-chan time.Time
+		var timer *time.Timer
+		if cl.config.StreamDials && cl.config.MinDialTimeout > 0 {
+			timer = time.NewTimer(cl.config.MinDialTimeout)
+			defer timer.Stop()
+			check = timer.C
+		}
+		for left > 0 && res.Conn == nil {
+			select {
+			case res = <-resCh:
+				left--
+			case <-check:
+				if t.rotateStreamDial() {
+					rotated = true
+					return
+				}
+				timer.Reset(time.Second)
+			}
 		}
 	}()
 	// There are still incompleted dials.
@@ -658,7 +676,7 @@ func (cl *Client) dialFirst(ctx context.Context, addr string) dialResult {
 	if res.Conn != nil {
 		go torrent.Add(fmt.Sprintf("network dialed first: %s", res.Conn.RemoteAddr().Network()), 1)
 	}
-	return res
+	return res, rotated
 }
 
 func forgettableDialError(err error) bool {
@@ -701,7 +719,12 @@ func (cl *Client) handshakesConnection(ctx context.Context, nc net.Conn, t *Torr
 // Returns nil connection and nil error if no connection could be established
 // for valid reasons.
 func (cl *Client) establishOutgoingConnEx(t *Torrent, addr IpPort, ctx context.Context, obfuscatedHeader bool) (c *connection, err error) {
-	dr := cl.dialFirst(ctx, addr.String())
+	dr, rotated := cl.dialFirst(ctx, addr.String(), t)
+	if rotated {
+		// No transport was established. Do not retry the same address
+		// immediately via the alternate handshake.
+		return nil, context.DeadlineExceeded
+	}
 	nc := dr.Conn
 	if nc == nil {
 		return

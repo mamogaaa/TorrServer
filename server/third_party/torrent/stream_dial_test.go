@@ -1,8 +1,12 @@
 package torrent
 
 import (
+	"context"
+	"net"
 	"testing"
 	"time"
+
+	"github.com/google/btree"
 )
 
 func TestSelectStreamBeforeQueuedDials(t *testing.T) {
@@ -25,5 +29,78 @@ func TestSelectStreamBeforeQueuedDials(t *testing.T) {
 	}
 	if d.next(now.Add(2*time.Second)) == 0 {
 		t.Fatal("expired streams must rejoin ordinary rotation")
+	}
+}
+
+func TestStreamDialRotation(t *testing.T) {
+	cl := &Client{config: &ClientConfig{HalfOpenConnsPerTorrent: 2, StreamDials: true}}
+	tr := &Torrent{cl: cl, maxEstablishedConns: 25, halfOpen: map[string]Peer{"a": {}, "b": {}}}
+	tr.peers.om = btree.New(2)
+	tr.stream.lanes = []StreamLane{{ID: 1}}
+	if tr.rotateStreamDial() {
+		t.Fatal("no other peer available")
+	}
+	tr.peers.om.ReplaceOrInsert(prioritizedPeersItem{prio: 1})
+	if !tr.rotateStreamDial() {
+		t.Fatal("all slots occupied, alternate peer waiting")
+	}
+	delete(tr.halfOpen, "b")
+	if tr.rotateStreamDial() {
+		t.Fatal("a slot is free")
+	}
+	tr.halfOpen["b"] = Peer{}
+	tr.stream.lanes = nil
+	if tr.rotateStreamDial() {
+		t.Fatal("no active playback")
+	}
+	tr.stream.lanes = []StreamLane{{ID: 1}}
+	tr.conns = make(map[*connection]struct{})
+	for range 4 {
+		tr.conns[new(connection)] = struct{}{}
+	}
+	if tr.rotateStreamDial() {
+		t.Fatal("enough peers connected")
+	}
+	if tr.stream.rotations != 1 {
+		t.Fatal(tr.stream.rotations)
+	}
+}
+
+type stalledStreamSocket struct {
+	net.Listener
+	done chan struct{}
+}
+
+func (s stalledStreamSocket) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 6881}
+}
+func (s stalledStreamSocket) dial(ctx context.Context, addr string) (net.Conn, error) {
+	<-ctx.Done()
+	close(s.done)
+	return nil, ctx.Err()
+}
+
+func TestRotateStalledTransportBeforeHandshake(t *testing.T) {
+	sock := stalledStreamSocket{done: make(chan struct{})}
+	cfg := NewDefaultClientConfig()
+	cfg.StreamDials = true
+	cfg.HalfOpenConnsPerTorrent = 1
+	cfg.MinDialTimeout = 50 * time.Millisecond
+	cl := &Client{config: cfg, conns: []socket{sock}}
+	tr := &Torrent{cl: cl, maxEstablishedConns: 25, halfOpen: map[string]Peer{"a": {}}}
+	tr.peers.om = btree.New(2)
+	tr.peers.om.ReplaceOrInsert(prioritizedPeersItem{prio: 1})
+	tr.stream.lanes = []StreamLane{{ID: 1}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	result, rotated := cl.dialFirst(ctx, "127.0.0.1:6882", tr)
+	if !rotated || result.Conn != nil || time.Since(start) < cfg.MinDialTimeout || ctx.Err() != nil {
+		t.Fatalf("unexpected rotation=%v after %v", rotated, time.Since(start))
+	}
+	select {
+	case <-sock.done:
+	case <-ctx.Done():
+		t.Fatal("pending dial was not cancelled")
 	}
 }

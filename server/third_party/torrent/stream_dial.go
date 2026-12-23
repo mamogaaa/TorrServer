@@ -85,7 +85,22 @@ func (cl *Client) dispatchDials() {
 		}
 	}
 }
-func (t *Torrent) StreamDials() (queued int, total uint64) {
+
+// Keep the normal timeout for sparse swarms, background work and streams
+// with an established peer pool. The ordinary dial limiter and all connection
+// limits still apply to the next peer.
+func (t *Torrent) rotateStreamDial() bool {
+	t.cl.lock()
+	defer t.cl.unlock()
+	if t.closed.IsSet() || len(t.stream.lanes) == 0 || len(t.conns) >= 4 ||
+		len(t.halfOpen) < t.maxHalfOpen() || t.peers.Len() == 0 {
+		return false
+	}
+	t.stream.rotations++
+	return true
+}
+
+func (t *Torrent) StreamDials() (queued int, total, rotations uint64) {
 	t.cl.rLock()
 	defer t.cl.rUnlock()
 	for _, j := range t.cl.streamDials.queue {
@@ -93,5 +108,5 @@ func (t *Torrent) StreamDials() (queued int, total uint64) {
 			queued++
 		}
 	}
-	return queued, t.stream.attempts
+	return queued, t.stream.attempts, t.stream.rotations
 }
