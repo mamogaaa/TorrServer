@@ -73,7 +73,9 @@ Check /echo, /hybrid and a known cached Range before reopening traffic.
 ## Testing a slow peer and large files
 
 For managed responsive readers the client can ask a second peer for the
-single block holding up a priority 5 read after 250 ms. The peer must have a
+single block holding up a priority 5 read after 250 ms. This includes
+time already spent in the peer queue. Overdue blocks get a 5 ms grace
+period when the reader reaches them. The peer must have a
 free request slot and the original request must still be outstanding. The
 first valid response cancels the other request. The passive cache snapshot
 reports these extra requests as `BlockRetries`. Other work keeps its normal
@@ -88,6 +90,8 @@ external swarm. Run with Python 3.9+ with assertions enabled.
 - `python3 tools/stream_stall.py QA_HOST 18871` simulates two peers with
   delayed blocks. Use `--baseline` on older versions to record the original
   retry delay. The new check also delays a probe and verifies the retry count.
+  Add `--adjacent` to delay all four 16 KiB blocks in each read using four
+  peers. The last block must recover before the normal one-second timeout.
 - `python3 tools/stream_large.py TEMP_DIR --qa QA_HOST --port 18871` hashes a
   fully populated virtual file larger than 100 GiB, then serves ranges over
   BitTorrent. A one-second 4K video pattern and audio repeat under distinct

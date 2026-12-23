@@ -49,7 +49,10 @@ def main():
     parser.add_argument('server', help='QA hostname or IPv4 address')
     parser.add_argument('port', type=int, help='BitTorrent TCP port')
     parser.add_argument('--baseline', action='store_true')
+    parser.add_argument('--adjacent', action='store_true',
+                        help='stall all four consecutive blocks in each read')
     args = parser.parse_args()
+    offsets = range(256 << 10, (256 << 10) + (65536 if args.adjacent else 1), 16384)
     base = 'http://' + args.server
     settings = json.load(http.urlopen(base + '/settings', b'{"action":"get"}', timeout=5))
     assert settings['DisableDHT'] and settings['DisablePEX'] and settings['RetrackersMode'] == 0
@@ -77,17 +80,17 @@ def main():
                     continue
                 i, start, size = struct.unpack('!III', packet[1:])
                 assert i < 8 and 0 < size <= 16384 and start + size <= UNIT
-                if i and start == offset:
+                if i and start in offsets:
                     with lock:
-                        pending[i].append((peer, time.monotonic()))
-                        if len(pending[i]) == 1:
+                        pending[i, start].append((peer, time.monotonic()))
+                        if len(pending[i, start]) == 1:
                             continue  # Simulate one stalled request, keep serving subsequent blocks.
                 sock.sendall(message(b'\x07' + packet[1:9] + DATA[start:start+size]))
         except (OSError, EOFError):
             return
 
     with ExitStack() as stack:
-        for i in range(2):
+        for i in range(4 if args.adjacent else 2):
             s = stack.enter_context(socket.create_connection((args.server, args.port), timeout=5))
             s.sendall(b'\x13BitTorrent protocol' + bytes(8) + digest + os.urandom(20))
             assert read(s, 68)[28:48] == digest
@@ -102,14 +105,16 @@ def main():
             with http.urlopen(request, timeout=8) as response:
                 assert response.status == 206 and response.read() == DATA[offset:offset+65536]
             if i:
-                with lock:
-                    (a, t1), (b, t2) = pending[i]
-                assert a != b
-                times.append(round((t2 - t1)*1000))
+                for start in offsets:
+                    with lock:
+                        (a, t1), (b, t2) = pending[i, start]
+                    assert a != b
+                    times.append(round((t2 - t1)*1000))
         if args.baseline:
             print('Time to second peer for blocked bytes (ms)', times)
             return
-        probe = times.pop()
+        probe = min(times[-len(offsets):])
+        del times[-len(offsets):]
         print('Time to second peer for blocked bytes (ms)', times, 'probe', probe)
         assert probe >= 900
         state = json.load(http.urlopen(base + '/cache', json.dumps(

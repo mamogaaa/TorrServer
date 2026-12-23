@@ -528,7 +528,7 @@ func (c *connection) request(r request, mw messageWriter) bool {
 		c.t.lastRequestedMu.Lock()
 		// A retry or cancellation can replace the timer after it fired
 		// but before its callback acquired the lock.
-		if c.t.lastRequested[r] != timer {
+		if c.t.lastRequested[r].Timer != timer {
 			c.t.lastRequestedMu.Unlock()
 			return
 		}
@@ -550,7 +550,7 @@ func (c *connection) request(r request, mw messageWriter) bool {
 			}
 		}
 	})
-	c.t.lastRequested[r] = timer
+	c.t.lastRequested[r] = requestTimer{timer, time.Now()}
 	c.t.lastRequestedMu.Unlock()
 
 	c.updateExpectingChunks()

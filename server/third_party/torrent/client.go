@@ -1110,7 +1110,7 @@ func (cl *Client) newTorrent(ih metainfo.Hash, specStorage storage.ClientImpl) (
 	}
 
 	t.pendingRequests = make(map[request]int)
-	t.lastRequested = make(map[request]*time.Timer)
+	t.lastRequested = make(map[request]requestTimer)
 
 	// t.logger = cl.logger.Clone().AddValue(t)
 	t.logger = cl.logger.WithContextValue(t)

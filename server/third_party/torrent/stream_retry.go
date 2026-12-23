@@ -6,6 +6,29 @@ import (
 	pp "github.com/anacrolix/torrent/peer_protocol"
 )
 
+type requestTimer struct {
+	*time.Timer
+	sent time.Time
+}
+
+// Adjacent chunks can be in flight together. Do not start a fresh 250 ms
+// wait when the reader reaches each successive hole in the same response.
+// Only the exact blocking request can be retried, even when it is overdue.
+func (t *Torrent) streamRetryDelay(req request) time.Duration {
+	const after = 250 * time.Millisecond
+	t.lastRequestedMu.Lock()
+	stamp, ok := t.lastRequested[req]
+	t.lastRequestedMu.Unlock()
+	if !ok {
+		return after
+	}
+	remain := after - time.Since(stamp.sent)
+	if remain < 5*time.Millisecond {
+		return 5 * time.Millisecond
+	}
+	return remain
+}
+
 // Called with the client lock held, like the normal connection writer.
 // Only the chunk directly blocking a responsive read may bypass the ordinary
 // duplicate timer. Let the usual receive path cancel the loser.

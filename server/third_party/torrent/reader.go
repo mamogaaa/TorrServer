@@ -198,7 +198,7 @@ func (r *reader) waitAvailable(pos, wanted int64, ctxErr *error, wait bool) (ava
 		if retry == nil && r.managed && r.responsive {
 			t := r.t
 			if req, ok := t.offsetRequest(r.torrentOffset(pos)); ok && t.stream.priority[int(req.Index)] == 5 {
-				retry = time.AfterFunc(250*time.Millisecond, func() {
+				retry = time.AfterFunc(t.streamRetryDelay(req), func() {
 					t.cl.lock()
 					defer t.cl.unlock()
 					if retry != nil && *ctxErr == nil {
