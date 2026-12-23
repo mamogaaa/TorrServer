@@ -92,7 +92,8 @@ def run(args):
     assert before['Cached']==0 and before['Total']==movie.length
     version = http.urlopen(base+'/echo',timeout=6).read().decode()
     w = csv.writer(sys.stdout)
-    w.writerow(['version','latency_ms','rate_mib_s','idle_s','generation','position_gib',
+    if not args.adjacent:
+        w.writerow(['version','latency_ms','rate_mib_s','idle_s','generation','position_gib',
                 'first_64k_ms','first_4m_ms','first_16m_ms','range_ms','largest_gap_ms',
                 'peak_queued','wire_bytes','retries'])
     with socket.create_connection((args.qa, args.port),timeout=10) as sock:
@@ -101,6 +102,29 @@ def run(args):
         sock.settimeout(90)
         seed = Seed(sock,movie,args.latency/1000,args.rate*(1<<20))
         seed.start()
+        if args.adjacent:
+            # Model a player issuing many short GETs. This seed deliberately
+            # sends queued replies even if a peer CANCEL crosses them.
+            url = (base + '/stream?index=1&play&intent=playback&contiguous=1'
+                   '&sid=adjacent&bitrate_bps=58280707&link=' + digest.hex())
+            started = time.monotonic()
+            size = 2 << 20
+            for i in range(32):
+                start = i * size
+                headers = {'Range': f'bytes={start}-{start+size-1}'}
+                with http.urlopen(http.Request(url, headers=headers), timeout=12) as res:
+                    assert res.status == 206
+                    assert res.read() == b''.join(movie.spans(start, size))
+                time.sleep(.015)
+            elapsed = time.monotonic() - started
+            time.sleep(.6)
+            stats = state('/cache', json.dumps(dict(action='peek', hash=d['hash'])).encode())
+            assert not stats['Readers'] and stats['HTTPCompleted'] == 32
+            assert not stats.get('Plan') and not stats.get('Pending')
+            print(json.dumps(dict(version=version, seconds=round(elapsed, 3),
+                                  wire=seed.sent, cancels=stats['PeerCancels'])))
+            seed.closed.set()
+            return
         previous = 0
         for seq,gib in enumerate([0,72,17,93],1):
             idle = args.idle if seq in [2,4] else .4 if seq==3 else 0
@@ -145,4 +169,6 @@ if __name__ == '__main__':
     parser.add_argument('--latency',type=int,default=120)
     parser.add_argument('--rate',type=float,default=18)
     parser.add_argument('--idle',type=float,default=6)
+    parser.add_argument('--adjacent', action='store_true',
+                        help='Verify 32 adjacent 2 MiB responses and report peer cancellations')
     run(parser.parse_args())

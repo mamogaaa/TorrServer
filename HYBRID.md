@@ -265,3 +265,16 @@ requested again from the same peer, the first reply satisfies live demand.
 
 Run `python3 tools/stream_cancel.py --help` for the isolated peer fixture.
 Test on a dedicated QA instance without any production viewers.
+
+### Avoid duplicate transfers between adjacent responses (hybrid.34)
+
+After a complete, confirmed contiguous HTTP response, drop scheduling
+priority immediately. For up to 120 ms the engine may retain requests
+already issued for that response's window. No new request is sent on
+its behalf. A new urgent head reconciles the queues immediately.
+Unfinished, failed and cancelled responses do not get this interval.
+
+Compare builds on the same freshly evicted private fixture with
+`python3 tools/stream_pipeline.py DIR --qa QA_HOST --adjacent`.
+The paced seed sends even replies that cross a CANCEL. It models a
+worst case for duplicate traffic. See STREAM-BACKLOG.md for limits.

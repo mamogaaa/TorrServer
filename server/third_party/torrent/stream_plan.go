@@ -16,6 +16,7 @@ type StreamLane struct {
 	Pieces   []int // sorted by deadline, unique across lanes
 }
 type streamPlan struct {
+	handoff                                *time.Timer
 	cancellations                          StreamCancelStats
 	idleDials                              uint64
 	discovery                              streamDiscovery
@@ -34,6 +35,14 @@ type streamPlan struct {
 // SetStreamPlan takes ownership of immutable inputs. Explicit DownloadPieces
 // demand stays independent so a cancelled stream cannot clear a shared job.
 func (t *Torrent) SetStreamPlan(prio map[int]int, lanes []StreamLane, owners map[int]uint64, offsets map[int]int64) {
+	t.SetStreamPlanAfterRange(prio, lanes, owners, offsets, 0)
+}
+
+// SetStreamPlanAfterRange drops all old priorities immediately. Only on
+// successful delivery of a confirmed contiguous HTTP range, let requests
+// already on the wire survive the gap to the next range for up to 120 ms.
+// A new head (including a seek) or withdrawn demand reconciles them sooner.
+func (t *Torrent) SetStreamPlanAfterRange(prio map[int]int, lanes []StreamLane, owners map[int]uint64, offsets map[int]int64, completed uint64) {
 	t.cl.lock()
 	defer t.cl.unlock()
 	if t.closed.IsSet() {
@@ -43,6 +52,7 @@ func (t *Torrent) SetStreamPlan(prio map[int]int, lanes []StreamLane, owners map
 		t.stream.dialUntil = time.Now().Add(4 * time.Second)
 	}
 	old := t.stream.priority
+	oldOwners := t.stream.owners
 	t.stream.owners = owners
 	t.stream.offsets = offsets
 	if len(t.stream.bytes) > 256 || t.stream.bytes == nil {
@@ -86,8 +96,28 @@ func (t *Torrent) SetStreamPlan(prio map[int]int, lanes []StreamLane, owners map
 			c.tickleWriter()
 		}
 	}
-	if cancel {
-		t.cancelUnusedRequests()
+	if cancel || (urgent && t.stream.handoff != nil) {
+		if timer := t.stream.handoff; timer != nil {
+			timer.Stop()
+			t.stream.handoff = nil
+		}
+		if urgent {
+			completed = 0
+		}
+		if t.cancelExceptRange(oldOwners, completed) {
+			var timer *time.Timer
+			timer = time.AfterFunc(120*time.Millisecond, func() {
+				t.cl.lock()
+				defer t.cl.unlock()
+				if t.stream.handoff == timer {
+					t.stream.handoff = nil
+					if !t.closed.IsSet() {
+						t.cancelUnusedRequests()
+					}
+				}
+			})
+			t.stream.handoff = timer
+		}
 	}
 }
 

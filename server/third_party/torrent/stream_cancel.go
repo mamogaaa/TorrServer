@@ -23,14 +23,24 @@ func (t *Torrent) StreamCancellations() StreamCancelStats {
 // stream, an explicit DownloadPieces job or a file priority. Scan the live
 // queues once per changed batch rather than once per retired piece.
 func (t *Torrent) cancelUnusedRequests() {
+	t.cancelExceptRange(nil, 0)
+}
+
+func (t *Torrent) cancelExceptRange(owners map[int]uint64, completed uint64) bool {
+	kept := false
 	for c := range t.conns {
 		for r := range c.requests {
 			i := int(r.Index)
 			if t.piecePriority(i) == PiecePriorityNone && !t.wantPieceIndex(i) {
+				if completed != 0 && owners[i] == completed {
+					kept = true
+					continue
+				}
 				c.postCancel(r, false)
 			}
 		}
 	}
+	return kept
 }
 
 // A peer can cross an in-flight reply with our CANCEL. Bound the number

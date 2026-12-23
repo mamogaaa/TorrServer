@@ -284,6 +284,12 @@ func (r *Reader) afterRead(n int, err error) {
 		f.sent += int64(n)
 		f.consume(int64(n), now)
 	}
+	// For a short contiguous response the final HTTP Write decides
+	// whether this is a successful handoff or a cancellation. A blocked
+	// writer is still covered by the normal tick and disconnect callback.
+	if f.http && f.continuationEnd != 0 && f.pos == f.rangeEnd && (err == nil || err == io.EOF) {
+		return
+	}
 	if f.pos >= f.fileEnd || old/c.pieceLength != f.pos/c.pieceLength || err != nil || f.readBytes == int64(n) || !f.http && f.confirmed >= 512*1024 && f.confirmed-int64(n) < 512*1024 {
 		c.replan(now)
 	}
@@ -379,7 +385,12 @@ func (r *Reader) detach() {
 		if !shadow {
 			hybrid.Default.StreamBudget(f.session, false, 0)
 		}
-		c.replan(time.Now())
+		var completed uint64
+		if f.http && f.continuationEnd != 0 && !f.stale && !r.cancelled() &&
+			f.outcome == "complete" && f.pos == f.rangeEnd && f.sent == f.rangeEnd-f.rangeStart {
+			completed = f.id
+		}
+		c.replanAfterRange(time.Now(), completed)
 	}
 }
 
@@ -479,6 +490,10 @@ func streamStarved(r *state.ReaderState) bool {
 
 // Called under planner.Lock. Never hold a storage lock while entering the engine.
 func (c *Cache) replan(now time.Time) {
+	c.replanAfterRange(now, 0)
+}
+
+func (c *Cache) replanAfterRange(now time.Time, completed uint64) {
 	t := c.torrent
 	if t == nil || c.isClosed.Load() {
 		return
@@ -719,7 +734,7 @@ func (c *Cache) replan(now time.Time) {
 	for k, v := range d {
 		byPiece[k] = v.Owner
 	}
-	t.SetStreamPlan(prios, lanes, byPiece, offsets)
+	t.SetStreamPlanAfterRange(prios, lanes, byPiece, offsets, completed)
 }
 
 // Join only exactly adjacent, delivered ranges with an explicit viewer

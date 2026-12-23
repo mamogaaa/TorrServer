@@ -206,3 +206,45 @@ func TestStreamCancelConcurrentSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamCancelRangeHandoff(t *testing.T) {
+	for _, mode := range []string{"resume", "idle", "other", "abort"} {
+		t.Run(mode, func(t *testing.T) {
+			tr, a, _, r := cancelFixture(t)
+			sendTestRequest(a, r)
+			id := uint64(7)
+			if mode == "other" {
+				id++
+			}
+			if mode == "abort" {
+				id = 0
+			}
+			tr.SetStreamPlanAfterRange(nil, nil, nil, nil, id)
+			if mode == "other" || mode == "abort" {
+				if tr.StreamCancellations().Requests != 1 {
+					t.Fatal("delayed unrelated cancellation")
+				}
+				return
+			}
+			tr.cl.lock()
+			wanted := tr.wantPieceIndex(0)
+			tr.cl.unlock()
+			if wanted || tr.StreamPending()[0] != 1 {
+				t.Fatal("new demand or premature CANCEL")
+			}
+			if mode == "resume" {
+				tr.SetStreamPlan(map[int]int{0: 5}, nil, map[int]uint64{0: 9}, nil)
+			}
+			time.Sleep(180 * time.Millisecond)
+			if mode == "resume" {
+				if tr.StreamCancellations().Requests != 0 || tr.StreamPending()[0] != 1 {
+					t.Fatal("continued block lost")
+				}
+				tr.SetStreamPlan(nil, nil, nil, nil)
+			}
+			if tr.StreamCancellations().Requests != 1 || len(tr.StreamPending()) != 0 {
+				t.Fatal("CANCEL missing")
+			}
+		})
+	}
+}
