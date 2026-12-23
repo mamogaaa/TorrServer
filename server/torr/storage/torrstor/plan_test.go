@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http/httptest"
 	"server/hybrid"
+	"server/torr/storage/state"
 	"testing"
 	"time"
 
@@ -106,5 +107,27 @@ func TestGenerationsAndBlockedReaders(t *testing.T) {
 	}
 	if len(s.Plan) != 4 {
 		t.Fatal("old windows survived", len(s.Plan))
+	}
+}
+
+func TestStreamStarved(t *testing.T) {
+	for _, tc := range []struct {
+		mode               string
+		wait, buffer, rate int64
+		want               bool
+	}{
+		{"active", 749, 0, 0, false},
+		{"active", 750, 0, 50, true},
+		{"active", 800, 0, 100, false},
+		{"active", 2000, 0, 500, true},
+		{"active", 3000, 100, 0, false},
+		{"stale", 3000, 0, 0, false},
+		{"technical", 3000, 0, 0, false},
+		{"idle", 3000, 0, 0, false},
+	} {
+		got := streamStarved(&state.ReaderState{Mode: tc.mode, WaitMS: tc.wait, BufferMS: tc.buffer, Rate: 100, Useful: tc.rate})
+		if got != tc.want {
+			t.Errorf("%+v got %v", tc, got)
+		}
 	}
 }

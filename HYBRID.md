@@ -106,12 +106,27 @@ external swarm. Run with Python 3.9+ with assertions enabled.
 
 In deadline mode, a stalled transport dial rechecks the torrent at the
 configured minimum timeout (3 s by default), then once a second. It yields
-its slot only if a stream lane exists, fewer than four peers are connected,
-all per-torrent slots are occupied and another peer is waiting. The client
+its slot only when a stream lane exists, all per-torrent slots are occupied
+and another peer is waiting. With four or more connections, an active reader
+must also be blocked without a buffer for 750 ms below its target rate, or
+for at least 2 s even if its previous rate was high. This catches choked
+connections without shortening the timeout for a healthy stream. The client
 still applies its ordinary connection limit and dial rate. Established
 connections and handshakes keep their normal deadlines. A sparse swarm
 without alternatives keeps the full transport timeout. The passive cache
 snapshot includes `DialAttempts`, `DialQueue` and `DialRotations`.
+`DialStarvedRotations` counts the subset triggered with at least four
+connected peers and a blocked playback lane.
+
+A dropped public swarm may leave up to six process-local endpoint fingerprints
+ranked by useful bytes. A candidate must have sent at least 256 KiB, contributed
+to a verified piece, had no failed piece and sent data within two minutes.
+The next active stream may rank those same candidates earlier only after
+normal rediscovery, within its own fair turn and first 64 attempts. No new
+addresses are injected. The hints expire after 15 minutes and are bounded
+to 64 swarms. Private and unknown metadata do not participate. `DialPreferred`
+counts selected hints, including those already first in line. A new process
+starts without history.
 
 ### Optional host free-space guard
 

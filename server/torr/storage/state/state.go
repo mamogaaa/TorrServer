@@ -8,6 +8,8 @@ type CacheState struct {
 	DialQueue              int
 	DialAttempts           uint64
 	DialRotations          uint64
+	DialStarvedRotations   uint64
+	DialPreferred          uint64
 	BlockRetries           uint64
 	Revision, Base         uint64         `json:",omitempty"`
 	Removed                []int          `json:",omitempty"`

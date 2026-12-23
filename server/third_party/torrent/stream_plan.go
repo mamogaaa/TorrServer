@@ -9,20 +9,21 @@ func (f *File) NewManagedReader() Reader {
 }
 
 type StreamLane struct {
-	ID     uint64
-	Pieces []int // sorted by deadline, unique across lanes
+	Starved bool // active playback blocked on a missing head piece
+	ID      uint64
+	Pieces  []int // sorted by deadline, unique across lanes
 }
 type streamPlan struct {
-	dialUntil                   time.Time
-	attempts, lastDial, retries uint64
-	rotations                   uint64
-	offsets                     map[int]int64
-	owners                      map[int]uint64
-	bytes                       map[uint64]int64
-	priority                    map[int]int
-	lanes                       []StreamLane
-	turn                        uint64
-	credit                      map[uint64]int
+	dialUntil                              time.Time
+	attempts, lastDial, retries            uint64
+	rotations, starvedRotations, preferred uint64
+	offsets                                map[int]int64
+	owners                                 map[int]uint64
+	bytes                                  map[uint64]int64
+	priority                               map[int]int
+	lanes                                  []StreamLane
+	turn                                   uint64
+	credit                                 map[uint64]int
 }
 
 // SetStreamPlan takes ownership of immutable inputs. Explicit DownloadPieces

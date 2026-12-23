@@ -14,6 +14,7 @@ type dialJob struct {
 	source peerSource
 }
 type streamDialer struct {
+	history streamHistory
 	queue   []dialJob
 	running bool
 	seq     uint64
@@ -62,7 +63,11 @@ func (cl *Client) dispatchDials() {
 			return
 		}
 		for len(d.queue) > 0 {
-			i := d.next(time.Now())
+			now := time.Now()
+			i := d.next(now)
+			if !d.queue[i].t.closed.IsSet() {
+				i = d.preferRediscovered(i, now)
+			}
 			j := d.queue[i]
 			copy(d.queue[i:], d.queue[i+1:])
 			d.queue[len(d.queue)-1] = dialJob{}
@@ -87,14 +92,28 @@ func (cl *Client) dispatchDials() {
 }
 
 // Keep the normal timeout for sparse swarms, background work and streams
-// with an established peer pool. The ordinary dial limiter and all connection
+// with a healthy established peer pool. The ordinary dial limiter and all connection
 // limits still apply to the next peer.
 func (t *Torrent) rotateStreamDial() bool {
 	t.cl.lock()
 	defer t.cl.unlock()
-	if t.closed.IsSet() || len(t.stream.lanes) == 0 || len(t.conns) >= 4 ||
+	if t.closed.IsSet() || len(t.stream.lanes) == 0 ||
 		len(t.halfOpen) < t.maxHalfOpen() || t.peers.Len() == 0 {
 		return false
+	}
+	if len(t.conns) >= 4 {
+		// Connections may all be choked or too slow to serve the head.
+		starved := false
+		for _, l := range t.stream.lanes {
+			if l.Starved {
+				starved = true
+				break
+			}
+		}
+		if !starved {
+			return false
+		}
+		t.stream.starvedRotations++
 	}
 	t.stream.rotations++
 	return true
@@ -109,4 +128,11 @@ func (t *Torrent) StreamDials() (queued int, total, rotations uint64) {
 		}
 	}
 	return queued, t.stream.attempts, t.stream.rotations
+}
+
+// StreamDialProgress reports aggregate counters only, with no peer identifiers.
+func (t *Torrent) StreamDialProgress() (starved, preferred uint64) {
+	t.cl.rLock()
+	defer t.cl.rUnlock()
+	return t.stream.starvedRotations, t.stream.preferred
 }

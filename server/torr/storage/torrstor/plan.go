@@ -285,6 +285,7 @@ func (c *Cache) streamState(s *state.CacheState) {
 		return
 	}
 	s.DialQueue, s.DialAttempts, s.DialRotations = c.torrent.StreamDials()
+	s.DialStarvedRotations, s.DialPreferred = c.torrent.StreamDialProgress()
 	s.BlockRetries = c.torrent.StreamRetries()
 	pending := c.torrent.StreamPending()
 	s.Pending = pending
@@ -292,6 +293,13 @@ func (c *Cache) streamState(s *state.CacheState) {
 		d.Pending = pending[i]
 		s.Plan[i] = d
 	}
+}
+
+// A short wait on a healthy head can be normal at a piece boundary.
+// A prolonged wait overrides a high historical rate after a seek.
+func streamStarved(r *state.ReaderState) bool {
+	return r.Mode == "active" && r.BufferMS == 0 && r.WaitMS >= 750 &&
+		(r.Useful < r.Rate || r.WaitMS >= 2000)
 }
 
 // Called under planner.Lock. Never hold a storage lock while entering the engine.
@@ -334,6 +342,7 @@ func (c *Cache) replan(now time.Time) {
 	d := map[int]state.Demand{}
 	offsets := map[int]int64{}
 	owners := map[uint64]uint64{}
+	starved := map[uint64]bool{}
 	unit := c.pieceLength
 	samples := p.recent[:min(p.observations, len(p.recent))]
 	latency := int64(80)
@@ -429,6 +438,9 @@ func (c *Cache) replan(now time.Time) {
 		if f.waiting {
 			row.WaitMS = max(0, now.Sub(f.startWait).Milliseconds())
 		}
+		if streamStarved(row) {
+			starved[f.group] = true
+		}
 		p.rows = append(p.rows, row)
 		owners[f.id] = f.group
 		var bytesDue int64
@@ -505,7 +517,7 @@ func (c *Cache) replan(now time.Time) {
 			}
 			return indices[a] < indices[b]
 		})
-		lanes = append(lanes, torrent.StreamLane{ID: id, Pieces: indices})
+		lanes = append(lanes, torrent.StreamLane{ID: id, Pieces: indices, Starved: starved[id]})
 	}
 	sort.Slice(lanes, func(i, j int) bool { return lanes[i].ID < lanes[j].ID })
 	byPiece := map[int]uint64{}

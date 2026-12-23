@@ -685,6 +685,7 @@ func (t *Torrent) numPiecesCompleted() (num int) {
 }
 
 func (t *Torrent) close() (err error) {
+	t.rememberStreamPeers(time.Now())
 	t.closed.Set()
 	t.tickleReaders()
 	if t.storage != nil {
@@ -1061,7 +1062,7 @@ func (t *Torrent) openNewConns() {
 		if t.cl.numHalfOpen >= t.cl.config.TotalHalfOpenConns {
 			return
 		}
-		p := t.peers.PopMax()
+		p := t.nextStreamPeer(time.Now())
 		t.initiateConn(p)
 	}
 }
