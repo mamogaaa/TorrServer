@@ -247,7 +247,14 @@ func (c *Cache) GetState() *state.CacheState {
 
 	if len(c.blocks) > 0 && c.torrent != nil {
 		cState.Hybrid = true
+		// Keep the plan and piece priorities on the same side of a
+		// cancellation. Release before traversing all the storage blocks.
+		c.planner.Lock()
 		runs := c.torrent.PieceStateRuns()
+		if planEnabled {
+			c.streamStateLocked(cState)
+		}
+		c.planner.Unlock()
 		locations := c.blocks[0].Store.Locations(c.hash.HexString())
 		index := 0
 		for _, run := range runs {
@@ -282,7 +289,11 @@ func (c *Cache) GetState() *state.CacheState {
 	readersState := make([]*state.ReaderState, 0)
 
 	if planEnabled && c.blocks != nil {
-		c.streamState(cState)
+		if len(c.blocks) == 0 || c.torrent == nil {
+			c.planner.Lock()
+			c.streamStateLocked(cState)
+			c.planner.Unlock()
+		}
 		if c.torrent != nil {
 			cState.PeerCancels = c.torrent.StreamCancellations()
 		}

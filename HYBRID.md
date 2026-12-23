@@ -278,3 +278,20 @@ Compare builds on the same freshly evicted private fixture with
 `python3 tools/stream_pipeline.py DIR --qa QA_HOST --adjacent`.
 The paced seed sends even replies that cross a CANCEL. It models a
 worst case for duplicate traffic. See STREAM-BACKLOG.md for limits.
+
+### MatriX.152-hybrid.35
+
+For an unambiguous jump send `intent=seek`. On an open-ended playback
+GET, Jellyfin can add `focus=lookup` or `focus=preview` when the reader
+could be sampling a frame. These are provisional priorities. A sustained
+response becomes playback after 4 MiB of confirmed HTTP writes. Explicit
+preview and probe requests do not promote. Inspect `promoted` in the
+cache event list. A client disconnect removes its demand. A second reader
+of the same block keeps its request.
+
+The first sustained MKV read examines up to 64 KiB of the existing prefix.
+When prefetch is enabled, direct SeekHead pointers can warm a Cues piece
+and a Tags piece, in that order. One low-priority piece is active at a
+time for at most eight seconds total. The planner skips duplicates, drops
+the job on cancellation, and leaves original Range offsets unchanged.
+Look for `mkv-index`, `mkv ready`, `mkv timeout` or `mkv cancelled`.

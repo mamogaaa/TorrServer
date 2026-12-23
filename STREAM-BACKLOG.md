@@ -33,9 +33,17 @@ nothing about how many bytes the player actually needed.
   writer bytes and discarded bytes from peer cancellation and late arrivals.
 - [x] Exercise disconnect before data and after a prefix, a surviving reader
   and a return to the cached range with a controlled BitTorrent peer.
-- [x] Classify adjacent direct ranges and throttle detected Lavf scans.
+- [x] Classify adjacent direct ranges and detect Lavf scans.
   Drop queued previews when their Jellyfin request is aborted.
 
 The open items above include end-device attribution beyond a proxy and
 proving subsequent reuse per cancelled block. Neither the HTTP writer nor
 the peer protocol supplies that attribution directly.
+
+## hybrid.35 and Jellyfin 1.3.12.0
+
+- [x] Replace heuristic scan rejection with provisional single-piece
+  priority. Promote sustained reads on delivered bytes. Preserve explicit
+  seek hints and the priority of independent clients.
+- [x] Stop MKV metadata warmup on abort. Read piece runs and plan state
+  under the same lock when exposing cancellation state.

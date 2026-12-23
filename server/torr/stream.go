@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"server/torr/storage/torrstor"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -198,6 +199,9 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 
 	if req.Method == http.MethodGet {
 		w := &playbackWriter{ResponseWriter: resp, ctx: req.Context(), threshold: min(file.Length(), 512<<10), record: reader.HTTPWrite, report: reader.HTTPFinish}
+		if reader.Focused() {
+			w.threshold = torrstor.FocusThreshold
+		}
 		if !probe {
 			hash := t.Hash().HexString()
 			w.confirm = reader.ConfirmDelivery

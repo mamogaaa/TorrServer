@@ -14,7 +14,8 @@ import (
 )
 
 type Reader struct {
-	flow *flow
+	flow      *flow
+	mkvPrefix []byte
 	torrent.Reader
 	offset    int64
 	readahead int64
@@ -123,6 +124,9 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 			hybrid.Default.Buffer(r.Session, float64(buffered)/speed)
 		}
 		n, err = r.readBackend(p)
+		if r.mkvPrefix != nil && len(r.mkvPrefix) < mkvPrefixLimit && r.offset == int64(len(r.mkvPrefix)) {
+			r.mkvPrefix = append(r.mkvPrefix, p[:min(n, mkvPrefixLimit-len(r.mkvPrefix))]...)
+		}
 		r.consumed += int64(n)
 
 		// samsung tv fix xvid/divx

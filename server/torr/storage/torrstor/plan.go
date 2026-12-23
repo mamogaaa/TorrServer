@@ -26,6 +26,7 @@ var shadow = os.Getenv("TS_STREAM_PLAN") == "shadow"
 const MiB = hybrid.MiB
 
 type flow struct {
+	focused                                                  bool // inferred image read, eligible for promotion after sustained delivery
 	http, finished                                           bool
 	outcome                                                  string
 	readBytes                                                int64
@@ -51,6 +52,7 @@ type playbackSpan struct {
 	until                time.Time
 }
 type streamPlanner struct {
+	mkv       mkvWarm
 	httpStats state.HTTPStats
 	playback  []playbackSpan
 	sync.Mutex
@@ -105,6 +107,9 @@ func (r *Reader) Hints(req *http.Request, kind string) {
 		}
 	}
 	f.kind = kind
+	if len(q["focus"]) == 0 {
+		r.captureMKV(req)
+	}
 	if sid := q.Get("sid"); len(sid) > 0 && len(sid) <= 80 {
 		f.sid = sid
 		if g, e := strconv.ParseUint(q.Get("generation"), 10, 53); e == nil {
@@ -112,10 +117,21 @@ func (r *Reader) Hints(req *http.Request, kind string) {
 			f.explicit = true
 		}
 	}
+	// This hint is advisory. Explicit probe, preview and seek requests
+	// retain their own lifecycle. Never time out an inferred video seek
+	// just because a client also opens the source for keyframes.
+	if req.Method == http.MethodGet && kind == "playback" && f.sid != "" &&
+		len(q["focus"]) == 1 && len(req.Header.Values("If-Range")) == 0 &&
+		len(req.Header.Values("Range")) == 1 && !strings.Contains(req.Header.Get("Range"), ",") {
+		if initial := q.Get("focus"); initial == "lookup" || initial == "preview" {
+			f.kind = initial
+			f.focused = true
+		}
+	}
 	// Only the caller tracking adjacent HTTP requests knows this is a
 	// continuation. Never widen a conditional, multipart or anonymous read.
 	if req.Method == http.MethodGet && kind == "playback" && f.sid != "" &&
-		f.rangeEnd != 0 && len(req.Header.Values("If-Range")) == 0 &&
+		!f.focused && f.rangeEnd != 0 && len(req.Header.Values("If-Range")) == 0 &&
 		len(q["contiguous"]) == 1 && q.Get("contiguous") == "1" {
 		f.continuationEnd = r.file.Offset() + r.file.Length()
 	}
@@ -328,6 +344,11 @@ func (r *Reader) TrackHTTP() {
 	}
 }
 
+const FocusThreshold = 4 * MiB
+
+// Called before the HTTP handler starts reading.
+func (r *Reader) Focused() bool { return r.flow != nil && r.flow.focused }
+
 // HTTPWrite counts even a partial write in the wire totals. Interrupted
 // writes never feed the demand estimator or confirm a viewing session.
 func (r *Reader) HTTPWrite(n int, failed bool) {
@@ -350,6 +371,12 @@ func (r *Reader) HTTPWrite(n int, failed bool) {
 	}
 	now := time.Now()
 	f.consume(int64(n), now)
+	if f.focused && f.confirmed >= FocusThreshold {
+		f.kind, f.focused = "playback", false
+		p.event(f, r.cache.pieceLength, "promoted")
+		r.cache.replan(now)
+		return
+	}
 	threshold := min(512*1024, r.cache.pieceLength)
 	if f.confirmed >= threshold && f.confirmed-int64(n) < threshold {
 		r.cache.replan(now)
@@ -447,17 +474,15 @@ func (c *Cache) watchStreams(t *torrent.Torrent) {
 		case now := <-tick.C:
 			p := &c.planner
 			p.Lock()
-			if len(p.flows) > 0 {
+			if len(p.flows) > 0 || p.mkv.origin != nil {
 				c.replan(now)
 			}
 			p.Unlock()
 		}
 	}
 }
-func (c *Cache) streamState(s *state.CacheState) {
+func (c *Cache) streamStateLocked(s *state.CacheState) {
 	p := &c.planner
-	p.Lock()
-	defer p.Unlock()
 	s.Strategy = "deadline"
 	if shadow {
 		s.Strategy = "shadow"
@@ -513,6 +538,8 @@ func (c *Cache) replanAfterRange(now time.Time, completed uint64) {
 		p.measured = now
 		p.useful = useful
 	}
+	pref := hybrid.Default.Policy(c.hash.HexString()).Prefetch
+	c.advanceMKV(now, pref)
 	flows := make([]*flow, 0, len(p.flows))
 	counts := map[uint64]int{}
 	var required int64
@@ -545,7 +572,7 @@ func (c *Cache) replanAfterRange(now time.Time, completed uint64) {
 	deficit := float64(required) > p.net
 	spare = spare && p.net > 1.2*float64(required) && (shadow || hybrid.Default.SpareCapacity())
 	sBytes := t.StreamBytes()
-	pref := hybrid.Default.Policy(c.hash.HexString()).Prefetch
+
 	coldHead := map[uint64]bool{}
 	for _, f := range flows {
 		if f.pos < 0 || f.pos >= f.fileEnd {
@@ -787,9 +814,17 @@ func (r *Reader) ConfirmDelivery(n, threshold int64) bool {
 		return false
 	}
 	if r.flow != nil {
+		var targets [2]int64
+		if r.mkvPrefix != nil {
+			targets = mkvTargets(r.mkvPrefix, r.file.Length())
+			r.mkvPrefix = nil
+		}
 		p := &r.cache.planner
 		p.Lock()
-		ok := !r.cancelled() && r.flow.outcome == "" && p.delivered(r.flow, r.file.Offset(), r.flow.pos, n, threshold, time.Now())
+		ok := !r.flow.focused && !r.cancelled() && r.flow.outcome == "" && p.delivered(r.flow, r.file.Offset(), r.flow.pos, n, threshold, time.Now())
+		if ok && targets != [2]int64{} {
+			r.queueMKV(targets, time.Now())
+		}
 		p.Unlock()
 		if !ok {
 			return false
