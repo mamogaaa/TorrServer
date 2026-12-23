@@ -5,28 +5,29 @@ import (
 )
 
 type CacheState struct {
-	DialQueue              int
-	DialAttempts           uint64
-	DialRotations          uint64
-	DialStarvedRotations   uint64
-	DialPreferred          uint64
-	BlockRetries           uint64
-	Revision, Base         uint64         `json:",omitempty"`
-	Removed                []int          `json:",omitempty"`
-	Pending                map[int]int    `json:",omitempty"`
-	Plan                   map[int]Demand `json:",omitempty"`
-	Events                 []Event        `json:",omitempty"`
-	Strategy               string         `json:",omitempty"`
-	PartialRAM, PartialSSD int64
-	Hybrid                 bool `json:",omitempty"`
-	Hash                   string
-	Capacity               int64
-	Filled                 int64
-	PiecesLength           int64
-	PiecesCount            int
-	Torrent                *state.TorrentStatus
-	Pieces                 map[int]ItemState
-	Readers                []*ReaderState
+	DHTLookups, DHTValues, DHTErrors uint64
+	DialQueue                        int
+	DialAttempts                     uint64
+	DialRotations                    uint64
+	DialStarvedRotations             uint64
+	DialPreferred                    uint64
+	BlockRetries                     uint64
+	Revision, Base                   uint64         `json:",omitempty"`
+	Removed                          []int          `json:",omitempty"`
+	Pending                          map[int]int    `json:",omitempty"`
+	Plan                             map[int]Demand `json:",omitempty"`
+	Events                           []Event        `json:",omitempty"`
+	Strategy                         string         `json:",omitempty"`
+	PartialRAM, PartialSSD           int64
+	Hybrid                           bool `json:",omitempty"`
+	Hash                             string
+	Capacity                         int64
+	Filled                           int64
+	PiecesLength                     int64
+	PiecesCount                      int
+	Torrent                          *state.TorrentStatus
+	Pieces                           map[int]ItemState
+	Readers                          []*ReaderState
 }
 
 type ItemState struct {

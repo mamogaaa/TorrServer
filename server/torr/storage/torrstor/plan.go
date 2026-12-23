@@ -286,6 +286,7 @@ func (c *Cache) streamState(s *state.CacheState) {
 	}
 	s.DialQueue, s.DialAttempts, s.DialRotations = c.torrent.StreamDials()
 	s.DialStarvedRotations, s.DialPreferred = c.torrent.StreamDialProgress()
+	s.DHTLookups, s.DHTValues, s.DHTErrors = c.torrent.StreamDiscovery()
 	s.BlockRetries = c.torrent.StreamRetries()
 	pending := c.torrent.StreamPending()
 	s.Pending = pending
@@ -343,6 +344,7 @@ func (c *Cache) replan(now time.Time) {
 	offsets := map[int]int64{}
 	owners := map[uint64]uint64{}
 	starved := map[uint64]bool{}
+	underfed := map[uint64]bool{}
 	unit := c.pieceLength
 	samples := p.recent[:min(p.observations, len(p.recent))]
 	latency := int64(80)
@@ -438,6 +440,9 @@ func (c *Cache) replan(now time.Time) {
 		if f.waiting {
 			row.WaitMS = max(0, now.Sub(f.startWait).Milliseconds())
 		}
+		if active && f.video() && f.confirmed >= min(512*1024, unit) && row.WaitMS >= 120 && row.BufferMS == 0 && p.net < .85*float64(required) {
+			underfed[f.group] = true
+		}
 		if streamStarved(row) {
 			starved[f.group] = true
 		}
@@ -517,7 +522,7 @@ func (c *Cache) replan(now time.Time) {
 			}
 			return indices[a] < indices[b]
 		})
-		lanes = append(lanes, torrent.StreamLane{ID: id, Pieces: indices, Starved: starved[id]})
+		lanes = append(lanes, torrent.StreamLane{ID: id, Pieces: indices, Starved: starved[id], Underfed: underfed[id]})
 	}
 	sort.Slice(lanes, func(i, j int) bool { return lanes[i].ID < lanes[j].ID })
 	byPiece := map[int]uint64{}

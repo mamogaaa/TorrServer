@@ -1437,6 +1437,17 @@ func (t *Torrent) announceToDht(s DhtServer) error {
 func (t *Torrent) dhtAnnouncer(s DhtServer) {
 	cl := t.cl
 	interval := dhtAnnounceInterval
+	finder, supported := s.(streamPeerFinder)
+	var wake chan struct{}
+	if supported && cl.config.StreamDials && !cl.config.NoDHT {
+		cl.lock()
+		d := &t.stream.discovery
+		if d.wake == nil {
+			d.wake = make(chan struct{})
+		}
+		wake = d.wake
+		cl.unlock()
+	}
 	for {
 		select {
 		case <-t.closed.LockedChan(cl.locker()):
@@ -1445,6 +1456,12 @@ func (t *Torrent) dhtAnnouncer(s DhtServer) {
 		}
 		cl.lock()
 		t.numDHTAnnounces++
+		if wake != nil {
+			earliest := time.Now().Add(12 * time.Second)
+			if t.stream.discovery.next.Before(earliest) {
+				t.stream.discovery.next = earliest
+			}
+		}
 		cl.unlock()
 		err := t.announceToDht(s)
 		if err != nil {
@@ -1455,11 +1472,17 @@ func (t *Torrent) dhtAnnouncer(s DhtServer) {
 		cl.unlock()
 		interval = nextDhtAnnounceInterval(interval, hasPeers)
 		timer := time.NewTimer(interval)
-		select {
-		case <-t.closed.LockedChan(cl.locker()):
-			timer.Stop()
-			return
-		case <-timer.C:
+	waiting:
+		for {
+			select {
+			case <-t.closed.LockedChan(cl.locker()):
+				timer.Stop()
+				return
+			case <-timer.C:
+				break waiting
+			case <-wake:
+				t.refreshStreamPeers(finder)
+			}
 		}
 	}
 }

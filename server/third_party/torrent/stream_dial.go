@@ -14,10 +14,11 @@ type dialJob struct {
 	source peerSource
 }
 type streamDialer struct {
-	history streamHistory
-	queue   []dialJob
-	running bool
-	seq     uint64
+	nextLookup time.Time
+	history    streamHistory
+	queue      []dialJob
+	running    bool
+	seq        uint64
 }
 
 func (cl *Client) enqueueDial(j dialJob) {

@@ -9,11 +9,13 @@ func (f *File) NewManagedReader() Reader {
 }
 
 type StreamLane struct {
-	Starved bool // active playback blocked on a missing head piece
-	ID      uint64
-	Pieces  []int // sorted by deadline, unique across lanes
+	Underfed bool // confirmed playback below its rate with no buffered head
+	Starved  bool // active playback blocked on a missing head piece
+	ID       uint64
+	Pieces   []int // sorted by deadline, unique across lanes
 }
 type streamPlan struct {
+	discovery                              streamDiscovery
 	dialUntil                              time.Time
 	attempts, lastDial, retries            uint64
 	rotations, starvedRotations, preferred uint64
@@ -49,6 +51,9 @@ func (t *Torrent) SetStreamPlan(prio map[int]int, lanes []StreamLane, owners map
 	}
 	t.stream.priority = prio
 	t.stream.lanes = lanes
+	if len(lanes) > 0 {
+		t.signalStreamDiscovery(time.Now())
+	}
 	credits := make(map[uint64]int, len(lanes))
 	for _, l := range lanes {
 		credits[l.ID] = t.stream.credit[l.ID]
