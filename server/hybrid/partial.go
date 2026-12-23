@@ -12,7 +12,7 @@ func (p *Block) Park(before time.Time) bool {
 		return false
 	}
 	defer p.Unlock()
-	if p.retired || p.data == nil || p.verified || p.saving || p.access.Load() >= before.UnixNano() {
+	if p.retired || p.coldOnly || p.data == nil || p.verified || p.saving || p.access.Load() >= before.UnixNano() {
 		return false
 	}
 	s := p.Store

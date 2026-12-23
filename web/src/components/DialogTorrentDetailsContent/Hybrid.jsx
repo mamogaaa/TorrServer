@@ -5,6 +5,8 @@ import { humanizeSize } from 'utils/Utils'
 import { Button, Switch, FormControlLabel, LinearProgress } from '@material-ui/core'
 import { useTranslation } from 'react-i18next'
 
+import statusText from './backgroundStatus'
+
 const presets = { Stream: [false, false, false], Prefetch: [true, false, false], Auto: [true, true, false], Pin: [true, true, true] }
 
 export default function Hybrid({ hash }) {
@@ -60,10 +62,7 @@ export default function Hybrid({ hash }) {
     {Background && !Pin && <div style={{ fontSize: 12, opacity: 0.8 }}>{ru ? 'Вся раздача после первого просмотра' : 'Complete torrent after first playback'}</div>}
     <LinearProgress variant='determinate' value={percent} />
     <small>{percent.toFixed(1)}% · SSD {humanizeSize(Hot) || '0 B'} · HDD {humanizeSize(Cold) || '0 B'}<br />
-      {!stats.Online ? (ru ? 'HDD недоступен' : 'HDD offline') :
-        item.Started ? (Cached === Total ? (ru ? 'Загрузка завершена' : 'Complete') :
-          stats.Limited ? (ru ? 'Фон ограничен' : 'Background limited') : (ru ? 'Докачка' : 'Downloading')) :
-          Background ? (ru ? 'Ожидает просмотра' : 'Waiting for playback') : (ru ? 'Только просмотр' : 'Streaming only')}
+      {statusText(stats, item, ru)}
     </small>
     {error && <div role='alert'>{error}</div>}
   </section>

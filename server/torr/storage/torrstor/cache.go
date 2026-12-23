@@ -25,6 +25,7 @@ type Cache struct {
 	storage.TorrentImpl
 	storage   *Storage
 	blocks    []*hybrid.Block
+	bound     atomic.Pointer[torrent.Torrent]
 	watchOnce sync.Once
 
 	// filled is the eviction input: memory the pieces occupy (allocated buffers in RAM mode),
@@ -132,6 +133,7 @@ func (c *Cache) SetTorrent(torr *torrent.Torrent) {
 	if c.blocks != nil {
 		c.watchOnce.Do(func() {
 			c.torrent = torr
+			c.bound.Store(torr)
 			go c.trimVolatile(torr)
 			if planEnabled {
 				go c.watchStreams(torr)
@@ -536,6 +538,14 @@ func (c *Cache) clearPriority() {
 			}
 		}
 	}
+}
+
+// ReserveCold fails closed for non-hybrid, closed or replaced caches.
+func (c *Cache) ReserveCold(t *torrent.Torrent, index int) bool {
+	if c == nil || c.isClosed.Load() || index < 0 || index >= len(c.blocks) || c.bound.Load() != t {
+		return false
+	}
+	return c.blocks[index].ReserveCold()
 }
 
 func (c *Cache) GetCapacity() int64 {

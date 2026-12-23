@@ -14,8 +14,9 @@ import (
 )
 
 type Reader struct {
-	flow      *flow
-	mkvPrefix []byte
+	releaseBackground func()
+	flow              *flow
+	mkvPrefix         []byte
 	torrent.Reader
 	offset    int64
 	readahead int64
@@ -45,6 +46,9 @@ type Reader struct {
 
 func newReader(file *torrent.File, cache *Cache) *Reader {
 	r := new(Reader)
+	if hybrid.Default != nil {
+		r.releaseBackground = hybrid.Default.HoldBackground()
+	}
 	r.file = file
 	if cache.blocks != nil && planEnabled {
 		if shadow {
@@ -211,6 +215,9 @@ func (r *Reader) Readahead() int64 {
 }
 
 func (r *Reader) Close() {
+	if r.releaseBackground != nil {
+		defer r.releaseBackground()
+	}
 	// file reader close in gotorrent
 	// this struct close in cache
 	if r.flow != nil {

@@ -51,16 +51,62 @@ func ConfigureHybrid(h string, p hybrid.Policy) error {
 }
 
 type job struct {
-	t    *torrent.Torrent
-	i    int
-	h    string
-	size int64
+	t        *torrent.Torrent
+	i        int
+	left     int64
+	progress time.Time
 }
 
-func (j job) cancel() { j.t.CancelPieces(j.i, j.i+1) }
+// A shared budget measures data that arrived, not the size of requests.
+// No idle credit. At most one outstanding piece per selected torrent.
+type backgroundBudget struct {
+	last, window time.Time
+	bytes, debt  int64
+	spare        bool
+}
 
-// A single admission budget covers all background torrents. CancelPieces
-// clears explicit priorities only; the engine's Reader demand takes precedence.
+func (b *backgroundBudget) update(now time.Time, received, rate int64) {
+	if b.last.IsZero() {
+		b.last = now
+		b.window = now
+	}
+	b.debt = max(0, b.debt+received-int64(now.Sub(b.last).Seconds()*float64(rate)))
+	b.last = now
+	b.bytes += received
+	if elapsed := now.Sub(b.window); elapsed >= 5*time.Second {
+		b.spare = float64(b.bytes) < elapsed.Seconds()*float64(rate)*0.8
+		b.window = now
+		b.bytes = 0
+	}
+}
+
+func backgroundBlocked(z hybrid.Stats) bool {
+	return !z.Online || z.HostPaused && !z.HDDPermit || z.Critical || z.Foreground || z.Cold >= z.ColdMax*9/10
+}
+
+// Recent titles share the same priority. Only open a fourth slot when
+// the previous five seconds used less than 80% of the shared budget.
+func candidates(z hybrid.Stats, spare bool, stalled map[string]time.Time, now time.Time) []string {
+	if backgroundBlocked(z) {
+		return nil
+	}
+	n := hybrid.RecentBackground
+	if spare {
+		n++
+	}
+	var out []string
+	for _, h := range z.Queue() {
+		if now.Before(stalled[h]) {
+			continue
+		}
+		out = append(out, h)
+		if len(out) == n {
+			break
+		}
+	}
+	return out
+}
+
 func (bt *BTServer) schedule() {
 	hybrid.Default.BeforePurge = func(h string) {
 		if hash, ok := hashFromHex(h); ok {
@@ -68,14 +114,13 @@ func (bt *BTServer) schedule() {
 		}
 	}
 	hybrid.Default.Run()
-	jobs := map[struct {
-		h string
-		i int
-	}]job{}
+	jobs := map[string]*job{}
 	pending := map[string]time.Time{}
-	var token int64
-	var paused bool
-	var next time.Time
+	stalled := map[string]time.Time{}
+	since := map[string]time.Time{}
+	cursor := map[string]int{}
+	var budget backgroundBudget
+	bgLimit := capacity("TS_BACKGROUND_MIB", hybrid.MiB)
 	var previous *rate.Limiter
 	var ceiling rate.Limit
 	tick := time.NewTicker(250 * time.Millisecond)
@@ -99,100 +144,97 @@ func (bt *BTServer) schedule() {
 		if speed != limit.Limit() {
 			limit.SetLimit(speed)
 		}
-		if z.Hot >= z.HotMax*3/4*85/100 {
-			paused = true
-		} else if z.Hot < z.HotMax*3/4*60/100 {
-			paused = false
-		}
-		blocked := z.HostPaused || paused || z.Critical || !z.Online || z.Cold >= z.ColdMax*9/10
-		for id, j := range jobs {
+		now := time.Now()
+		blocked := backgroundBlocked(z)
+		var received int64
+		for h, j := range jobs {
+			v := z.Items[h]
 			select {
 			case <-j.t.Closed():
-				delete(jobs, id)
-				continue
 			default:
+				if !blocked && v.BackgroundActive && v.Background && v.Started {
+					left := j.t.PieceBytesMissing(j.i)
+					if left < j.left {
+						received += j.left - left
+						j.progress = now
+					}
+					j.left = left
+					if !hybrid.Default.Has(h, j.i) {
+						if now.Sub(j.progress) < 60*time.Second {
+							continue
+						}
+						stalled[h] = now.Add(time.Minute)
+					}
+				}
 			}
-			if !z.Items[j.h].Started || blocked || z.Limited && len(jobs) > 1 {
-				j.cancel()
-				delete(jobs, id)
-				continue
-			}
-			if j.t.PieceState(j.i).Complete {
-				j.cancel()
-				delete(jobs, id)
-			}
-		}
-
-		if z.Limited && token > 0 {
-			token = 0
+			hybrid.Default.StopBackground(h)
+			delete(jobs, h)
 		}
 		if blocked {
-			token = 0
-		} else if z.Limited {
-			token += 128 * 1024
-		} else {
-			increment := int64(8 * hybrid.MiB)
-			if z.Hot >= z.HotMax*3/4*75/100 {
-				increment = hybrid.MiB
-				token = 0
-			}
-			token = min(token+increment, 32*hybrid.MiB)
+			budget = backgroundBudget{}
+			continue
 		}
-		active := 0
-		for _, h := range z.Queue() {
-			v := z.Items[h]
-			hash, _ := hashFromHex(h)
-			tr := bt.GetTorrent(hash)
-			if tr == nil {
-				if time.Now().Before(pending[h]) || blocked {
-					continue
-				}
-				pending[h] = time.Now().Add(60 * time.Second)
-				go func() { GetTorrent(h) }()
+		speedLimit := bgLimit
+		if z.Limited {
+			speedLimit = 256 * 1024
+		}
+		budget.update(now, received, speedLimit)
+		if budget.debt > 0 || z.PressurePending != 0 {
+			continue
+		}
+		for _, h := range candidates(z, budget.spare, stalled, now) {
+			if jobs[h] != nil || len(jobs) >= hybrid.RecentBackground+1 {
 				continue
 			}
-			tr.AddExpiredTime(90 * time.Second)
+			hash, ok := hashFromHex(h)
+			if !ok {
+				continue
+			}
+			tr := bt.GetTorrent(hash)
+			if tr == nil {
+				if !now.Before(pending[h]) {
+					pending[h] = now.Add(time.Minute)
+					go func() { GetTorrent(h) }()
+				}
+				if since[h].IsZero() {
+					since[h] = now
+				}
+				if now.Sub(since[h]) > 60*time.Second {
+					stalled[h] = now.Add(time.Minute)
+					delete(since, h)
+				}
+				continue
+			}
 			tr.muTorrent.Lock()
 			t := tr.Torrent
 			tr.muTorrent.Unlock()
 			if t == nil || t.Info() == nil {
 				continue
 			}
-
-			if blocked || v.Cached == v.Total && v.Total > 0 || time.Now().Before(next) {
-				continue
+			delete(since, h)
+			bt.mu.RLock()
+			storage := bt.storage
+			bt.mu.RUnlock()
+			if storage == nil {
+				break
 			}
-			active++
-			if active > 3 {
-				continue
-			}
-			maxJobs := 12
-			if z.Limited {
-				maxJobs = 1
-			}
-			if len(jobs) >= maxJobs || token <= 0 {
-				continue
-			}
-			for i := 0; i < t.NumPieces() && len(jobs) < maxJobs && token > 0; i++ {
-				if t.PieceState(i).Complete {
+			cache := storage.GetCache(hash)
+			n := t.NumPieces()
+			for k := 0; k < n; k++ {
+				i := (cursor[h] + k) % n
+				state := t.PieceState(i)
+				if state.Complete || state.Priority != torrent.PiecePriorityNone {
 					continue
 				}
-				// Don't add background priority to pieces already owned by a reader.
-				if t.PieceState(i).Priority != torrent.PiecePriorityNone {
-					continue
+				left := t.PieceBytesMissing(i)
+				if hybrid.Default.StartBackground(h, func() bool {
+					return cache.ReserveCold(t, i) && t.StartBackgroundPiece(i)
+				}, func() { t.StopBackgroundPiece(i) }) {
+					tr.AddExpiredTime(90 * time.Second)
+					jobs[h] = &job{t, i, left, now}
+					cursor[h] = i
 				}
-				size := t.Info().Piece(i).Length()
-				t.DownloadPieces(i, i+1)
-				jobs[struct {
-					h string
-					i int
-				}{h, i}] = job{t, i, h, size}
-				token -= size
-				if z.Limited {
-					token = 0
-					next = time.Now().Add(time.Duration(float64(time.Second) * float64(size) / (512 * 1024)))
-					break
-				}
+				break
 			}
 		}
 	}

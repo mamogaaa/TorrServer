@@ -31,8 +31,9 @@ type Policy struct {
 func defaultPolicy() Policy { return Policy{Prefetch: true, Background: true} }
 
 type Item struct {
-	playingUntil time.Time
-	epoch        uint64
+	playingUntil     time.Time
+	backgroundActive bool
+	epoch            uint64
 	Policy
 	Explicit    bool
 	Started     bool
@@ -45,18 +46,19 @@ type Item struct {
 	hot, cold, cached int64
 }
 type Store struct {
-	pending               []*coldWrite
-	pressure              PressureStats
-	drainCursor           string
-	hostGuard, hostPaused bool
-	checkHostAt           time.Time
-	fifo                  []string
-	warming               map[string]bool
-	uploadBusy            bool
-	saveMu                sync.Mutex
-	BeforePurge           func(string)
-	heartbeat             time.Time
-	scratch, reserved     int64
+	bg                               backgroundGate
+	pending                          []*coldWrite
+	pressure                         PressureStats
+	drainCursor                      string
+	hostGuard, hostPaused, hddPermit bool
+	checkHostAt                      time.Time
+	fifo                             []string
+	warming                          map[string]bool
+	uploadBusy                       bool
+	saveMu                           sync.Mutex
+	BeforePurge                      func(string)
+	heartbeat                        time.Time
+	scratch, reserved                int64
 
 	sync.Mutex
 	items                                  map[string]*Item
@@ -409,7 +411,9 @@ func (s *Store) drain() error {
 	// the scheduler, or a request handler.
 	if s.hostGuard && !time.Now().Before(s.checkHostAt) {
 		ok := hostAllowsBackground(filepath.Join(s.cold, ".ts-bg-ready"), time.Now())
+		hdd := hostAllowsBackground(filepath.Join(s.cold, ".ts-bg-hdd-ready"), time.Now())
 		s.Lock()
+		s.hddPermit = hdd
 		s.hostPaused = !ok
 		s.Unlock()
 		s.checkHostAt = time.Now().Add(2 * time.Second)

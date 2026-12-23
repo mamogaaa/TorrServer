@@ -31,9 +31,20 @@ const pressureLimit = 128 * MiB
 // Called only by the asynchronous verified block spill. Keep startup and
 // tail metadata on SSD, even while the host has suspended background work.
 func (s *Store) putVerified(h string, i int, data []byte, digest metainfo.Hash) error {
+	return s.spillVerified(h, i, data, digest, false)
+}
+
+func (s *Store) spillVerified(h string, i int, data []byte, digest metainfo.Hash, coldOnly bool) error {
 	s.Lock()
 	x := s.items[h]
-	if !s.hostGuard || !s.hostPaused || x == nil || x.Purge || i < 0 || i >= len(x.Locations)-1 ||
+	if coldOnly {
+		if x == nil || x.Purge || i < 0 || i >= len(x.Locations) || x.size(i) != int64(len(data)) ||
+			!s.online || time.Since(s.heartbeat) >= 10*time.Second ||
+			(s.hostGuard && s.hostPaused && !s.hddPermit) {
+			s.Unlock()
+			return errors.New("HDD background unavailable")
+		}
+	} else if !s.hostGuard || !s.hostPaused || x == nil || x.Purge || i < 0 || i >= len(x.Locations)-1 ||
 		x.Locations[i] != 0 || int64(i)*x.Unit < 16*MiB || x.size(i) != int64(len(data)) ||
 		len(data) > 32*MiB || (x.readers == 0 && !time.Now().Before(x.playingUntil)) {
 		s.Unlock()
@@ -92,6 +103,10 @@ func (s *Store) putVerified(h string, i int, data []byte, digest metainfo.Hash) 
 		}
 		s.Lock()
 	}
+	if coldOnly {
+		s.Unlock()
+		return errors.New("background piece awaiting HDD")
+	}
 	s.pressure.PressureFallback += n
 	s.Unlock()
 	return s.putHot(h, i, data, x, epoch)
@@ -126,7 +141,7 @@ func (s *Store) drainPending(cold int64) error {
 	var size int64
 	for _, w := range s.pending {
 		next := size + int64(len(w.data))
-		if w.item != x || w.epoch != x.epoch || x.Locations[w.index] != 0 || next > 32*MiB || cold+next > s.coldMax {
+		if w.item != x || w.epoch != x.epoch || x.Locations[w.index] != 0 || (next > 32*MiB && w != first) || cold+next > s.coldMax {
 			continue
 		}
 		w.active = true
@@ -143,7 +158,9 @@ func (s *Store) drainPending(cold int64) error {
 		ok := err == nil && !x.Purge && s.items[w.hash] == x && x.epoch == w.epoch && x.Locations[w.index] == 0
 		if ok {
 			x.set(w.index, 'C')
-			s.rememberLocked(s.path(w.hash, w.index), w.data)
+			if len(w.data) <= 32*MiB {
+				s.rememberLocked(s.path(w.hash, w.index), w.data)
+			}
 			s.pressure.PressureBytes += int64(len(w.data))
 			s.writes++
 			s.dirty = true

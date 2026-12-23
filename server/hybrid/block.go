@@ -23,9 +23,23 @@ type Block struct {
 	data     []byte
 	temp     *os.File
 	retired  bool
+	coldOnly bool
 	verified bool
 	saving   bool
 	access   atomic.Int64
+}
+
+// ReserveCold is called before the engine requests a background piece.
+// Keep the tag through cancellation: late or partial peer writes can arrive
+// after a reader takes over. Never move those bytes to the local SSD.
+func (p *Block) ReserveCold() bool {
+	p.Lock()
+	defer p.Unlock()
+	if p.retired || p.verified || p.saving || p.Size <= 0 || p.Size > pressureLimit {
+		return false
+	}
+	p.coldOnly = true
+	return true
 }
 
 func (p *Block) WriteAt(b []byte, off int64) (int, error) {
@@ -120,14 +134,16 @@ func (p *Block) Spill() {
 	}
 	p.saving = true
 	data := p.data
+	coldOnly := p.coldOnly
 	p.Unlock()
 	go func() {
-		e := p.Store.putVerified(p.Hash, p.Index, data, p.Digest)
+		e := p.Store.spillVerified(p.Hash, p.Index, data, p.Digest, coldOnly)
 		p.Lock()
 		defer p.Unlock()
 		p.saving = false
 		if e == nil && len(p.data) > 0 && &p.data[0] == &data[0] {
 			p.data = nil
+			p.coldOnly = false
 			p.verified = false
 		}
 	}()
